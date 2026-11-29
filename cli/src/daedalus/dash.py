@@ -19,7 +19,7 @@ from rich.table import Table
 from rich.text import Text
 
 from . import live, loop, questions, roles, state, ui, verify
-from .repo import Repo, read_doc, section, set_field, strip_comments
+from .repo import Refused, Repo, read_doc, section, set_field, strip_comments
 
 ID_RE = re.compile(r"^(BP|INTAKE)-\d+$", re.I)
 
@@ -379,8 +379,15 @@ def open_blueprint(repo: Repo, b: state.Blueprint, ask, out, during_execute: boo
             out("  The architect didn't leave a question this time; pick what to do, or say it in your own words.")
         options = [] if asked_architect else [("A", "Ask the architect for options", True)]
         options += [("B", "Send it back to work as it is", asked_architect), ("C", "Drop it", False)]
+        can_requeue, _ = state.requeue_check(repo, b)
+        if can_requeue:
+            # stopped with nothing to decide: back in line, no new approval (it's what you approved)
+            options = [(k, l, False) for k, l, _ in options] + [
+                ("Q", "Back to the queue: it starts when it's next in line", True)]
         pick = wizard("How do you want to unblock it?", options, ask, out, body=_block_reason(b),
                       custom="or tell the worker what to do")
+        if pick == "Q" and can_requeue:
+            return state.requeue(repo, b.id)
         if pick == "A" and not asked_architect:
             roles.blocked_options(repo, b, out)
             return open_blueprint(repo, state.reload(b), ask, out, during_execute, asked_architect=True)
@@ -728,3 +735,60 @@ def looks_like_id(repo: Repo, text: str) -> bool:
     return bool(ID_RE.match(t)) or (repo.root / "plans" / f"{t}.md").is_file()
 
 
+
+
+def btw(repo: Repo, text: str, ask, out) -> str:
+    """`/btw [BP-NNN] <words>`: a short chat. Without an id it's the architect about the project; with a reviewed
+    blueprint it's the reviewer about its review. Follow-ups keep the same session; Enter on its own ends it.
+    When an answer suggests something, it comes up as the usual choice of options and is acted on here."""
+    bp = None
+    m = re.match(r"\s*((?:BP|SP)-\d+)\b[:,]?\s*(.*)$", text, re.S)
+    if m:
+        bp = state.get(repo, m.group(1))
+        text = m.group(2).strip() or "What should I know about this one?"
+    session, result, turns = None, "", 0
+    while text:
+        r = roles.btw(repo, text, bp, session, out)
+        session = r["session"] or session
+        turns += 1
+        answer = r["text"].strip()
+        shown = re.split(r"(?m)^## Suggestion\s*$", answer)[0].strip()
+        title = f"{r['role']}" + (f"  {bp.id}" if bp else "")
+        ui.console.print(Panel(Text(shown or "(no answer)"), title=Text(title, style="bold"), title_align="left",
+                               border_style="magenta", padding=(0, 1)))
+        qs = questions.parse(answer, "Suggestion")
+        if qs:
+            q = qs[0]
+            opts = [(o.key, o.label, o.recommended) for o in q.options]
+            pick = wizard("Act on it?", opts, ask, out, body=q.text, custom="or keep talking")
+            chosen = next((o for o in q.options if o.key == pick), None)
+            if chosen is None:
+                text = pick                     # their own words: carry on the conversation
+                continue
+            done = _act_on_suggestion(repo, chosen.label, bp, ask, out)
+            if done:
+                return done
+        try:
+            text = (ask("  btw › (Enter to finish) ") or "").strip()
+        except (Refused, EOFError):          # one-shot, no terminal to follow up in
+            text = ""
+    return result or f"btw: {turns} turn{'s' if turns != 1 else ''}"
+
+
+def _act_on_suggestion(repo: Repo, label: str, bp, ask, out) -> str:
+    """Do what a /btw suggestion offered, through the normal flows (so every gate still applies)."""
+    kind, _, what = label.partition(":")
+    kind, what = kind.strip().lower(), what.strip()
+    if kind.startswith("create") and what:
+        return create(repo, what, ask, out)
+    if kind.startswith("patch") and what:
+        return patch(repo, what, ask, out)
+    if kind.startswith("plan") and what:
+        return plan(repo, what, ask, out)
+    if kind.startswith("change") and what:
+        target = bp or next((b for b in state.all_blueprints(repo) if b.id in kind.upper()), None)
+        if target is None:
+            return ""
+        roles.revise_headless(repo, target.path, what, target, out)
+        return f"{target.id}: changed as suggested; open it to check"
+    return ""

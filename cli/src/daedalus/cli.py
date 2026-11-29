@@ -610,6 +610,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--leave-out", nargs="*", default=[], help="files to keep out of the commit")
     s.add_argument("--by", default="you", help=argparse.SUPPRESS)
 
+    s = sub.add_parser("btw", help="a quick aside: ask the architect, or the reviewer about a blueprint (btw BP-001 ...)")
+    s.add_argument("message", nargs="+")
+
+    s = sub.add_parser("requeue", help="put a stopped or escalated blueprint back to Planned, if it's unchanged since you approved it")
+    s.add_argument("id")
+    s.add_argument("--note", default="")
+
     s = sub.add_parser("push", help="push the current branch to the configured remote (never forced)")
 
     s = sub.add_parser("cleanup", help="delete merged bp/ branches, prune worktrees and remote refs, drop old run caches")
@@ -789,6 +796,11 @@ def run(ctx: Ctx, argv: list[str], ask=input, out=print) -> None:
     elif cmd == "merge":
         out(roles.merge(repo, a.id, out, push=True if a.push else False if a.no_push else None,
                         leave_out=a.leave_out, by=a.by))
+    elif cmd == "btw":
+        from . import dash
+        out(dash.btw(repo, " ".join(a.message), ask, out))
+    elif cmd == "requeue":
+        out(state.requeue(repo, a.id, a.note))
     elif cmd == "push":
         from . import gitops
         out(gitops.push(repo))
@@ -833,7 +845,7 @@ def run(ctx: Ctx, argv: list[str], ask=input, out=print) -> None:
 # ---------- shell ----------
 
 COMMANDS = ["execute", "plan", "patch", "doctor", "status", "metrics", "new", "approve", "mark", "note", "call", "verify", "work", "review", "create", "draft",
-            "init", "merge", "push", "cleanup", "precheck", "pack", "nav", "resume", "watch", "replay", "proxy", "run", "record", "help", "quit"]
+            "init", "merge", "push", "cleanup", "requeue", "btw", "precheck", "pack", "nav", "resume", "watch", "replay", "proxy", "run", "record", "help", "quit"]
 
 
 def _session(repo: Repo):
@@ -868,6 +880,8 @@ recommend, and a choice of options. Enter takes the recommended one.
   /patch <tiny fix>  straight to the worker, no architect call, cheaper review (small, low-risk changes only)
   /plan <idea>       start or change a plan document ("add to the rewrite plan that ...")
   anything else      in plain words, the same as /create
+  /btw [BP] <words>  a quick chat: the architect about the project, or the reviewer about a blueprint's review;
+                     follow up as long as you like, Enter ends it; a suggestion it makes becomes a choice
   /merge <BP>        commit only that blueprint's files (asks before pushing)  ·  /push  ·  /cleanup
 
   Enter on its own redraws the dashboard. The old commands still work: /verify, /review, /merge, /metrics,
@@ -921,6 +935,8 @@ def shell(repo: Repo) -> int:
                 msg = dash.plan(repo, rest.strip(), safe, print)
             elif verb == "patch" and rest.strip():
                 msg = dash.patch(repo, rest.strip(), safe, print)
+            elif verb == "btw" and rest.strip():
+                msg = dash.btw(repo, rest.strip(), safe, print)
             elif line.startswith("/") or verb in COMMANDS:
                 run(ctx, shlex.split(bare, posix=True), ask=safe)
             else:

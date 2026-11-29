@@ -309,6 +309,8 @@ def transition(repo: Repo, bp_id: str, target: str, by: str, note: str | None = 
     previous = bp.status
     set_field(bp.path, "status", target)
     ev = {"type": "transition", "by": by, "from": previous, "to": target}
+    if target == "approved":
+        ev["spec"] = spec_hash(bp.path.read_text(encoding="utf-8"))      # what was approved, for requeue
     if target == "in_progress" and previous != "implemented" and repo.is_git():
         # where this attempt's work starts: its diff, scope check and review are measured from here, so commits
         # already on the branch (other work, earlier blueprints) are never counted as this blueprint's
@@ -413,3 +415,63 @@ def next_step(repo: Repo, bp: Blueprint, all_status: dict[str, str], code: str |
     if st == "escalated":
         return "you", f"/resume {bp.id}"
     return None
+
+
+# ---------- requeue: back to Planned without a new approval ----------
+
+def spec_hash(text: str) -> str:
+    """The blueprint as approved: its whole file minus the status line (which every transition rewrites)."""
+    import hashlib
+    body = re.sub(r"(?m)^status:[^\n]*\n?", "", text.replace("\r\n", "\n"), count=1)
+    return hashlib.sha1(body.encode("utf-8")).hexdigest()[:12]
+
+
+def requeue_check(repo: Repo, bp: Blueprint) -> tuple[bool, str]:
+    """Whether a stopped or escalated blueprint can go back to approved without you approving it again: you
+    approved it before, its text is exactly what you approved, none of its work is in the checkout, and it isn't
+    waiting on an answer. Anything else is a real decision, so it stays yours."""
+    if bp.hand_edited:
+        return False, "its status was edited by hand"
+    if bp.status not in ("in_progress", "escalated"):
+        return False, f"it's '{bp.status}'; requeue is for a stopped (in_progress) or escalated blueprint"
+    ev = bp.events()
+    approvals = [e for e in ev if e.get("type") == "transition" and e.get("to") == "approved"]
+    if not approvals:
+        return False, "you never approved it"
+    now = spec_hash(bp.path.read_text(encoding="utf-8"))
+    approved = approvals[-1].get("spec")
+    if approved is None and repo.is_git():
+        # approved before specs were recorded: the committed copy counts if it was committed as approved
+        rel = bp.path.relative_to(repo.top).as_posix()
+        committed = repo.git("show", f"HEAD:{rel}", check=False)
+        if re.search(r"(?m)^status:\s*approved\b", committed):
+            # repo.git strips the final newline, so try the copy with and without it
+            approved = next((h for h in (spec_hash(committed + "\n"), spec_hash(committed)) if h == now),
+                            spec_hash(committed))
+    if approved is None:
+        return False, "there's no record of what you approved to compare against"
+    if approved != now:
+        return False, "the blueprint changed since you approved it"
+    files = {f for e in ev if e.get("type") == "files" for f in e.get("files") or []}
+    left = sorted(files & set(repo.changed_files(None)))
+    if left:
+        return False, "its worker's edits are still in the checkout (" + ", ".join(left[:4]) + "): finish or stash them"
+    log = bp.dir / "worklog.md"
+    if log.is_file():
+        from . import questions
+        if questions.parse(log.read_text(encoding="utf-8"), "Blocked"):
+            return False, "its worker is waiting on an answer (open it to answer)"
+    return True, "unchanged since you approved it"
+
+
+def requeue(repo: Repo, bp_id: str, note: str = "") -> str:
+    bp = get(repo, bp_id)
+    ok, why = requeue_check(repo, bp)
+    if not ok:
+        raise Refused(f"{bp.id} can't go back to the queue without you: {why}")
+    previous = bp.status
+    set_field(bp.path, "status", "approved")
+    bp.log({"type": "transition", "by": "cli", "from": previous, "to": "approved", "requeue": True,
+            "spec": spec_hash(bp.path.read_text(encoding="utf-8")),
+            "note": note or "requeued: unchanged since you approved it"})
+    return f"{bp.id}: back to Planned ({why})"

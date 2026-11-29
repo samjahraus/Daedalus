@@ -1259,3 +1259,59 @@ def apply_nav_delta(repo: Repo, bp: state.Blueprint) -> str:
         rpath.write_text(t, encoding="utf-8")
         done.append(f"route {route['task_type']}")
     return ", ".join(done)
+
+
+# ---------- /btw: a short aside with the architect, or the reviewer about its review ----------
+
+CHAT_TOOLS = ["Read", "Glob", "Grep"]       # read only: an aside never edits anything
+CHAT_STEPS = 15
+SUGGESTION_FORMAT = (
+    "If what the human says points at new work or a change, end your answer with a `## Suggestion` heading and "
+    "exactly one question in the format below, with options from this list (only the ones that fit, the one "
+    "you'd pick first marked recommended):\n"
+    "- A: Create a blueprint: <the request in one plain sentence>\n"
+    "- B: Patch: <a tiny low-risk change in one sentence>\n"
+    "- C: Plan: <what to add to which plan>\n"
+    "- D: Change {bp}: <the edit to that blueprint>\n"
+    "- E: Nothing for now\n"
+    "No `## Suggestion` section when there's nothing to act on.")
+
+
+def btw(repo: Repo, message: str, bp: state.Blueprint | None = None, session: str | None = None,
+        out=print) -> dict:
+    """One turn of an aside. With a blueprint that has a review, the reviewer answers about it (so the human can
+    ask why it flagged something); otherwise the architect answers about the project. Read-only tools, a small
+    step cap, low effort unless `routing.architect.chat` says otherwise. A follow-up resumes the same session, so
+    it keeps what it already read. Returns {"text", "session", "role"}."""
+    from .questions import FORMAT_HELP
+    role = "reviewer" if bp is not None and bp.latest_review() else "architect"
+    if role == "reviewer":
+        cfg = role_cfg(repo, "reviewer", bp)
+    else:
+        cfg = architect_cfg(repo, bp, "chat")
+        if cfg.get("_tier") != "chat":
+            cfg["effort"] = "low"
+    cfg["tools"] = cfg["allowed_tools"] = CHAT_TOOLS
+    cfg["max_steps"] = CHAT_STEPS
+    who = "the reviewer of " + bp.id if role == "reviewer" else "the architect"
+    suggestion = SUGGESTION_FORMAT.replace("{bp}", bp.id if bp else "BP-NNN") + "\n\n" + FORMAT_HELP
+    if session:
+        cfg["_resume"] = session
+        cfg["_resume_prompt"] = (f"The human follows up: \"{message.strip()}\"\n\nSame rules: short, plain, no "
+                                 f"edits; a `## Suggestion` only if there's something to act on.")
+    extra = []
+    if bp is not None and role == "reviewer":
+        rev = bp.latest_review()
+        extra.append((f"your review ({rev[2].name})", rev[2].read_text(encoding="utf-8")))
+    elif bp is None:
+        extra += [("open blueprints", _open_list(repo, True)), ("plans", plans_list(repo, True))]
+    pack_path = packs.write(repo, packs.build(repo, role, bp, extra=extra), f"{bp.id if bp else 'repo'}-btw", True)
+    prompt = (f"This is not a work call. You are {who}, and the human is asking you something as an aside from "
+              f"the Daedalus dashboard, like a quick chat. Read the context pack at {rel(repo, pack_path)} in full. "
+              f"The human says: \"{message.strip()}\"\n\nAnswer in plain words, briefly: a few sentences, or a "
+              f"short list when that's clearer. If you need to look something up, search first and read only the "
+              f"part you need. Don't edit or write any file, don't change a status, and don't write a review. "
+              f"Ask the human back when you need to know more to answer well.\n\n{suggestion}")
+    res = _call(repo, role, cfg, prompt, pack_path, False, bp, False, out)
+    return {"text": (res.last_message if res else "") or "", "session": (res.run.session if res and res.run else None),
+            "role": role}

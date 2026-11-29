@@ -68,6 +68,8 @@ check, Ready to merge ...). From there:
 - **`/patch <tiny fix>`** goes straight to the worker for small, low-risk changes, with no architect call.
 - **`/plan <idea>`** writes or edits a plan document.
 - **Type an id** (`BP-003`) to see why it's where it is and what to do next.
+- **`/btw <words>`** is a quick chat with the architect, or with a blueprint's reviewer (`/btw BP-001 why
+  did you flag that?`). If it points at new work, it offers to create it.
 - **`/merge`**, **`/push`**, **`/cleanup`** handle git: a merge commits only that blueprint's files.
 
 Every command also works one-shot (`daedalus execute BP-001`, `daedalus merge BP-001 --push`), so your own AI
