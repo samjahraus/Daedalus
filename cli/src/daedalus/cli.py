@@ -6,6 +6,7 @@ import json
 import os
 import shlex
 import sys
+from pathlib import Path
 
 from . import __version__, checks, events, nav, pack as packs, proxy, roles, scaffold, state, ui, verify
 from rich.text import Text
@@ -591,6 +592,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--interactive", action="store_true")
     s.add_argument("--dry-run", action="store_true")
 
+    s = sub.add_parser("setup", help="put Daedalus into a project: copy the core, add the pointer block, git init")
+    s.add_argument("path", nargs="?", help="the project folder (default: here)")
+    s.add_argument("--core", help="the core .daedalus folder to copy (default: the one next to this CLI)")
+    s.add_argument("--no-git", action="store_true", help="don't git init a folder that isn't a repo")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--init", dest="init", action="store_true", default=None, help="run init right after")
+    g.add_argument("--no-init", dest="init", action="store_false", help="don't run or ask about init")
+
     s = sub.add_parser("init", help="architect profiles the repo and builds the nav skeleton")
     s.add_argument("--dry-run", action="store_true")
 
@@ -773,6 +782,8 @@ def run(ctx: Ctx, argv: list[str], ask=input, out=print) -> None:
         out(dash.open_item(repo, a.id, ask, out) or "")
     elif cmd == "draft":
         out(roles.draft(repo, a.id, a.interactive, a.dry_run, out))
+    elif cmd == "setup":
+        raise Refused(f"{repo.top.name} is already set up (it has .daedalus/). `daedalus init` profiles it again")
     elif cmd == "init":
         out(roles.init(repo, True, a.dry_run, out))
     elif cmd == "merge":
@@ -938,10 +949,47 @@ def answer_or_refuse(ask):
     return wrapped
 
 
+def setup_command(a) -> int:
+    """`daedalus setup [folder]`: copy the core in, add the pointer block, git init if needed; then init for an
+    existing codebase (asked first: it's an architect session), or a starter project.md for a new one."""
+    from . import setup as su
+    target = Path(a.path or ".")
+    core = su.core_dir(a.core)
+    su.plan(target)                    # refuses before anything is printed or written
+    print(f"Setting up Daedalus in {target.resolve()}")
+    res = su.run(target, core, git_init=not a.no_git)
+    if res["existing"]:
+        print(f"\n  Found {res['sources']}{'+' if res['sources'] >= 200 else ''} source files: an existing codebase. "
+              f"Next is `daedalus init`: the architect reads the code and drafts .daedalus/project.md (stack, build "
+              f"and verify commands) and the nav map, and asks about anything it can't tell.")
+        go = a.init
+        if go is None and sys.stdin.isatty():
+            go = (input("  Run init now? It opens a Claude session (architect, Opus) [Y/n] ").strip().lower()
+                  in ("", "y", "yes"))
+        if go:
+            from . import roles
+            os.chdir(res["top"])
+            print(roles.init(Repo.find(res["top"]), True, False, print))
+        else:
+            print(f"  Later: cd \"{res['top']}\" and run `daedalus init`.")
+    else:
+        print("\n  A new project (no code yet), so there's nothing for init to profile. Fill in "
+              ".daedalus/project.md as it takes shape (at least the build and verify commands before the first "
+              "blueprint runs) and set confirmed: true. Then `daedalus` and say what to build.")
+    print("  Review .daedalus/project.md, then set confirmed: true. `daedalus doctor` checks the rest.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if argv[:1] == ["setup"]:          # the one command that runs before there is a .daedalus/
+        try:
+            return setup_command(build_parser().parse_args(argv))
+        except Refused as e:
+            print(f"refused: {e}", file=sys.stderr)
+            return 2
     try:
         repo = Repo.find()
     except Refused as e:

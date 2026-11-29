@@ -4,9 +4,13 @@ The drop-in folder. Everything here is the same for every project except `projec
 
 ## Install into a repo
 
+Run `daedalus setup` in the repo root. It does steps 1 and 2 below (and `git init` if needed); for an existing
+codebase it then offers step 3. By hand:
+
 1. Copy `.daedalus/` into the repo root.
 2. Append the block in `POINTER-BLOCK.md` to the repo's `AGENTS.md` and `CLAUDE.md`.
-3. Ask the architect to run init: draft `project.md` and the nav index, then confirm both (`confirmed: true`).
+3. Existing code: `daedalus init`, where the architect drafts `project.md` and the nav index; then confirm both
+   (`confirmed: true`). A new, empty project skips init: fill `project.md` in as it takes shape.
 
 ## The loop
 

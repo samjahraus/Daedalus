@@ -41,12 +41,21 @@ git clone https://github.com/samjahraus/Daedalus
 uv tool install --editable .\Daedalus\cli
 ```
 
-Then in your project:
+Then, in your project's root folder (new or existing):
 
-1. Copy `core/.daedalus/` into the repo root, and append `core/POINTER-BLOCK.md` to its `AGENTS.md` and `CLAUDE.md`.
-2. Fill in `.daedalus/project.md` (stack, conventions, and the build and test commands per verify tier), or let
-   the architect draft it with `daedalus init`, then set `confirmed: true`.
-3. Run `daedalus doctor`, then `daedalus`.
+```powershell
+daedalus setup
+```
+
+It copies `core/.daedalus/` in, adds the Daedalus pointer to `AGENTS.md` and `CLAUDE.md` (creating them if
+needed, keeping what's there), and makes the folder a git repo if it isn't one. It costs no tokens.
+
+- **Existing codebase:** setup offers to run `daedalus init` next. The architect reads the code and drafts
+  `.daedalus/project.md` (stack, conventions, build and test commands per verify tier) and the nav map of the code.
+- **New project:** nothing to profile yet, so setup writes a starter `project.md`. Fill it in as the project
+  takes shape (at least the build and verify commands before the first blueprint runs).
+
+Review `project.md` and set `confirmed: true`, run `daedalus doctor`, then `daedalus`.
 
 ## Using it
 

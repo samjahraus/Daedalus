@@ -81,7 +81,9 @@ def commit_merge(repo: Repo, bp: state.Blueprint, extra: list[str], leave_out: l
 
 
 def branch(repo: Repo) -> str:
-    return repo.git("rev-parse", "--abbrev-ref", "HEAD", check=False)
+    """The current branch, also in a repo with no commits yet (where rev-parse only says HEAD)."""
+    return (repo.git("symbolic-ref", "--short", "-q", "HEAD", check=False)
+            or repo.git("rev-parse", "--abbrev-ref", "HEAD", check=False))
 
 
 def ahead(repo: Repo) -> int | None:

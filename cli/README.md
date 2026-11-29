@@ -82,6 +82,8 @@ A status changed by hand in a blueprint file no longer matches its `events.jsonl
 
 | Command | Does |
 |---|---|
+| `daedalus setup [folder] [--init\|--no-init] [--no-git] [--core PATH]` | Puts Daedalus into a project (run it outside one): copies the core `.daedalus/` in, adds the pointer block to `AGENTS.md` and `CLAUDE.md` (kept, or created), and runs `git init` if the folder isn't a repo. No tokens. With 5 or more source files it's an existing codebase, so it offers `init`; otherwise it writes a starter `project.md`. Refuses a folder that already has `.daedalus/` or isn't the repo root |
+| `/init` | The architect profiles an existing codebase: drafts `project.md` (stack, verify commands, conventions, no-go zones) and one nav node per module, and asks what it can't tell. One Claude session |
 | `/status` | Inbox: what needs you, what's in flight, what's ready |
 | `/run <BP>` | Drive a blueprint unattended until it needs you |
 | `/record <BP> <tier> pass\|fail [--note]` | Your result for a human tier |
@@ -103,7 +105,7 @@ A status changed by hand in a blueprint file no longer matches its `events.jsonl
 | `/doctor [--login]` | Checks git, the agent CLIs and logins, rtk, Headroom and the verify programs, with fixes |
 | `/proxy [status\|start\|stop]` | The Headroom proxy: whether it answers, tokens it has saved, which roles use it |
 | `/metrics [BP]` | Tokens, cache %, spend, orientation, tool output, failed commands and raw builds per blueprint, plus "worth a look" hints. With a BP: one row per agent call and its largest outputs |
-| `/mark`, `/note`, `/call`, `/new`, `/init` | Direct state changes, notes, manual usage, templates, repo profiling |
+| `/mark`, `/note`, `/call`, `/new` | Direct state changes, notes, manual usage, templates |
 
 Add `--dry-run` to any model command to see the exact harness command, pack size and prompt without running it.
 
