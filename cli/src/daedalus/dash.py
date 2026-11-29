@@ -340,7 +340,7 @@ def open_blueprint(repo: Repo, b: state.Blueprint, ask, out, during_execute: boo
                                                     ("B", "Drop it", False)], ask, out,
                           body="; ".join(errs), custom="or say what to change")
             if pick == "A":
-                roles.revise_headless(repo, b.path, "Complete the missing parts: " + "; ".join(errs), b, out)
+                roles.finish_drafts(repo, [b], out)
                 return open_blueprint(repo, state.reload(b), ask, out)
             if pick == "B":
                 return _drop(repo, b)
@@ -537,8 +537,11 @@ def open_intake(repo: Repo, path: Path, ask, out) -> str:
     for r in rows[:8]:
         cells = [c.strip() for c in r.strip("|").split("|")]
         if len(cells) >= 3 and any(cells):
-            body.append(f"  • {cells[0]} {cells[2]}" + (f"  (risk {cells[4]})" if len(cells) > 4 and cells[4] else "")
-                        + "\n")
+            # the ID column's label (A, B or an id), so questions that say "A and B above" can be followed
+            label = re.sub(r"[`*()]", "", cells[1]).split(",")[0].strip() if len(cells) > 1 else ""
+            label = label if label and label not in ("-", "none") else "•"
+            body.append(f"  {label}  {cells[0]}: {cells[2]}"
+                        + (f"  (risk {cells[4]})" if len(cells) > 4 and cells[4] else "") + "\n")
     ui.console.print(Panel(body, title=Text(f"{path.stem}  your request", style="bold"), title_align="left",
                            border_style="yellow", padding=(0, 1)))
     ask_questions(path, "Open questions", ask, out)
@@ -563,11 +566,26 @@ def review_drafts(repo: Repo, new: list, ask, out) -> str:
     for b in new:
         ask_questions(b.path, "Open questions", ask, out)
     ready = [state.reload(b) for b in new if not state.validate(state.reload(b))]
+    unfinished = [state.reload(b) for b in new if state.validate(state.reload(b))]
+    if unfinished:
+        body = "\n".join(f"{b.id} {b.meta.get('title', '')}: " + "; ".join(state.validate(b)) for b in unfinished)
+        pick = wizard(f"{len(unfinished)} of {len(new)} drafts aren't finished", [
+            ("A", "Ask the architect to finish them", True), ("B", "Leave them as drafts", False)], ask, out,
+            body=body, custom=None)
+        if pick != "A":
+            return f"{len(unfinished)} unfinished drafts on the dashboard"
+        roles.finish_drafts(repo, unfinished, out)
+        new = [state.reload(b) for b in new]
+        for b in new:
+            ask_questions(b.path, "Open questions", ask, out)
+        ready = [b for b in new if not state.validate(b)]
     names = ", ".join(f"{b.id} {b.meta.get('title', '')}" for b in new)
     if len(new) == 1:
         names += "\n\n" + _summary(state.reload(new[0]), repo)
-    pick = wizard(f"{len(new)} blueprint{'s' if len(new) != 1 else ''} drafted",
-                  [("A", "Approve all and execute now", True), ("B", "Approve all, execute later", False),
+    if not ready:
+        return "the drafts still aren't complete; open one to see what's missing"
+    pick = wizard(f"{len(ready)} blueprint{'s' if len(ready) != 1 else ''} ready",
+                  [("A", "Approve and execute now", True), ("B", "Approve, execute later", False),
                    ("C", "Leave them as drafts to look at", False)], ask, out, body=names, custom=None)
     if pick == "C":
         return f"{len(new)} drafts on the dashboard"

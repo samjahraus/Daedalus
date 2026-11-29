@@ -2,6 +2,7 @@
 name = "daedalus"
 version = "0.1.0"
 description = "Daedalus: a file-based operating system for AI-built software (architect, worker, reviewer)."
+license = "MIT"
 requires-python = ">=3.11"
 dependencies = ["pyyaml>=6", "prompt_toolkit>=3.0.40", "rich>=13.7"]
 

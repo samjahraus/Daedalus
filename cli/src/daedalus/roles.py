@@ -242,7 +242,7 @@ def _call(repo: Repo, role: str, cfg: dict, prompt: str, pack_path: Path, intera
     transcript = runs / f"{bp.id if bp else 'repo'}-{role}-{stamp}.jsonl"
     pack_text = pack_path.read_text(encoding="utf-8")
     cap = ((repo.config.get("limits") or {}).get("max_steps") or {}).get(role)
-    if cap:
+    if cap and not cfg.get("max_steps"):
         cfg["max_steps"] = int(cap)
     if not interactive:
         # the pack is sent on stdin above the task; telling the agent to read the file again cost a full copy
@@ -875,10 +875,14 @@ def architect_cfg(repo: Repo, bp: state.Blueprint | None, kind: str | None = Non
 
 
 def _architect(repo: Repo, prompt: str, tag: str, bp: state.Blueprint | None = None, out=print,
-               extra: list | None = None, kind: str | None = None):
-    """One headless architect call that edits files, then hands control back to the dashboard."""
+               extra: list | None = None, kind: str | None = None, steps: int | None = None):
+    """One headless architect call that edits files, then hands control back to the dashboard. `steps` raises
+    the step cap for calls that write several files (drafting a breakdown)."""
     from .questions import FORMAT_HELP
     cfg = architect_cfg(repo, bp, kind)
+    budget = steps or int(((repo.config.get("limits") or {}).get("max_steps") or {}).get("architect") or 0)
+    if steps:
+        cfg["max_steps"] = steps
     pack_path = architect_pack(repo, bp, f"{tag}-architect", lambda c: [("open blueprints", _open_list(repo, c, bp)),
                                                                      ("plans", plans_list(repo, c))] + list(extra or []),
                                out)
@@ -886,7 +890,10 @@ def _architect(repo: Repo, prompt: str, tag: str, bp: state.Blueprint | None = N
             f"questions in Daedalus, not in this session. Read the context pack at {rel(repo, pack_path)} in full "
             f"first. {prompt}\n\nQuestion format, wherever you ask the human something:\n{FORMAT_HELP}\n\n"
             f"Never edit a `status:` field or events.jsonl. Do not change source code. You have file tools only "
-            f"(read, search, edit, write): don't try to run commands.")
+            f"(read, search, edit, write): don't try to run commands."
+            + (f"\n\nBudget: about {budget} tool steps, then the run is stopped and unwritten work is lost. Read "
+               f"only what you will cite (search first, then read the part you need), write each file as soon as "
+               f"you can, and refine it after; leave the last few steps for writing." if budget else ""))
     return _call(repo, "architect", cfg, full, pack_path, False, bp, False, out)
 
 
@@ -943,7 +950,9 @@ def intake_headless(repo: Repo, message: str, out=print) -> tuple[Path, state.Bl
                      f"for the human, fill {prov.id} in completely now (its title and risk in the front matter, then "
                      f"goal, approach, acceptance criteria, nav nodes, cited ADRs, tasks, impact; intake ref "
                      f"{path.stem}#N) and use {prov.id} as the ID in the breakdown and the Items Outcome column: that "
-                     f"saves a second call. Otherwise leave {prov.id} exactly as it is; Daedalus removes it.",
+                     f"saves a second call. Otherwise leave {prov.id} exactly as it is; Daedalus removes it, and the "
+                     f"human never sees it: don't mention it in what you say. In the breakdown's ID column, label "
+                     f"blueprints still to draft A, B, C (just the letter), and refer to them by that letter.",
                path.stem, out=out)
     text = path.read_text(encoding="utf-8")
     prov = state.reload(prov)
@@ -1026,29 +1035,73 @@ def scaffold_breakdown(repo: Repo, intake: Path) -> list[state.Blueprint]:
     header = [c.strip().lower() for c in rows[0].strip().strip("|").split("|")]
     col = {name: i for i, name in enumerate(header)}
     made, epic_id = [], None
+    letters: dict[str, str] = {}          # "(A, to draft)" in the ID column -> the id it got
     for row in rows[2:]:
         cells = [c.strip() for c in row.strip().strip("|").split("|")]
         get = lambda k: cells[col[k]] if k in col and col[k] < len(cells) else ""    # noqa: E731
         kind = get("kind").strip("`* ").lower()
-        title = get("title").strip("`* ")
-        if kind not in ("epic", "blueprint", "spike") or not title:
+        scope = " ".join(get("title").replace("`", "").split())
+        if kind not in ("epic", "blueprint", "spike") or not scope:
             continue
-        risk = get("risk").strip("`* ").lower()
-        risk = risk if risk in ("low", "med", "high") else ("med" if risk == "medium" else None)
+        title = short_title(scope)
+        cell = get("risk").strip("`* ").lower()
+        first = (re.findall(r"[a-z]+", cell) or [""])[0]
+        risk = first if first in ("low", "med", "high") else ("med" if first == "medium" else None)
         guessed = get("id").strip("`* ")
-        path = scaffold.create(repo, kind, title, epic=epic_id if kind != "epic" else None,
+        deps = get("blocked by")
+        dep_ids = [i for i in dict.fromkeys(re.findall(r"\b(?:BP|SP)-\d+\b", deps)
+                                            + [letters[x] for x in re.findall(r"\b([A-Z])\b", deps) if x in letters])]
+        epic = epic_id
+        if kind != "epic" and not epic and dep_ids:
+            # no epic row: it belongs where the work it builds on lives (and its folder goes there too)
+            epic = next((d.meta.get("epic") for d in state.all_blueprints(repo)
+                         if d.id in dep_ids and d.meta.get("epic") not in (None, "", "none")), None)
+            if epic and not any(p.is_dir() for p in (repo.root / "work").glob(f"{epic}*")):
+                epic = None
+        path = scaffold.create(repo, kind, title, epic=epic if kind != "epic" else None,
                                risk=risk if kind != "epic" else None)
         new_id = "-".join(path.parent.name.split("-")[:2])
+        m = re.match(r"\(?([A-Z])\b", guessed)
+        if m:
+            letters[m.group(1)] = new_id
         if kind == "epic":
             epic_id = new_id
         else:
-            made.append(state.get(repo, new_id))
+            b = state.get(repo, new_id)
+            if "visual" in cell:
+                set_field(b.path, "tags", "[visual]")
+            items = [x for x in re.findall(r"\d+", get("items"))]
+            if items:
+                set_field(b.path, "intake", "[" + ", ".join(f"{intake.stem}#{x}" for x in items) + "]")
+            if scope != title:
+                SCOPES[new_id] = scope
+            dep_ids = [i for i in dep_ids if i != new_id]
+            if dep_ids:
+                set_field(b.path, "blocked_by", "[" + ", ".join(dep_ids) + "]")
+            made.append(b)
         if guessed and guessed != new_id and re.fullmatch(r"(BP|EP)-\d+", guessed):
             text = re.sub(rf"\b{re.escape(guessed)}\b", new_id, text)
         elif not guessed:
             text = text.replace(row, row.replace("|  |", f"| {new_id} |", 1), 1)
+        elif m:
+            text = text.replace(row, row.replace(f"| {get('id')} |", f"| {new_id} |", 1), 1)
     intake.write_text(text, encoding="utf-8")
-    return made
+    return [state.reload(b) for b in made]
+
+
+SCOPES: dict[str, str] = {}     # a breakdown row's full text, when its title was shortened
+
+
+def short_title(text: str, limit: int = 70) -> str:
+    """A title, not a spec: a long breakdown cell keeps the part before its first colon, or its first words."""
+    text = text.strip().rstrip(".")
+    if len(text) <= limit:
+        return text
+    head = text.split(":", 1)[0].strip()
+    if 8 <= len(head) <= limit:
+        return head
+    cut = text[:limit].rsplit(" ", 1)[0]
+    return cut.rstrip(",;(") + "..."
 
 
 def draft_headless(repo: Repo, intake_id: str, out=print) -> list[state.Blueprint]:
@@ -1056,14 +1109,17 @@ def draft_headless(repo: Repo, intake_id: str, out=print) -> list[state.Blueprin
     made = scaffold_breakdown(repo, path)
     if not made:
         raise Refused(f"{path.stem}'s Proposed breakdown has no blueprint rows to draft")
-    listing = "\n".join(f"- {b.id}: {roles_rel(repo, b.path)} ({b.meta.get('title')})" for b in made)
+    listing = "\n".join(f"- {b.id}: {roles_rel(repo, b.path)} ({b.meta.get('title')})"
+                        + (f"\n  scope from the breakdown: {SCOPES[b.id]}" if b.id in SCOPES else "") for b in made)
     _architect(repo, f"The blueprints in the approved breakdown of {rel(repo, path)} have been created for you, with "
                      f"ids and history:\n{listing}\nFill each one in completely from its template sections: goal, "
                      f"approach, acceptance criteria, nav nodes (`nav:`), cited ADRs, tasks, impact. Use the intake's "
                      f"Decisions as settled answers and its stated assumptions. Set `intake:` refs like "
                      f"{path.stem}#N and `blocked_by:`. Fill the Outcome column of the intake's Items table. Leave "
-                     f"`status:` alone. Anything still ambiguous goes under the blueprint's Open questions.",
-               f"{path.stem}-draft", out=out)
+                     f"`status:` alone. Anything still ambiguous goes under the blueprint's Open questions. "
+                     f"Daedalus already set risk, tags, blocked_by, epic and intake from the breakdown; correct "
+                     f"them only if they're wrong. Write one blueprint completely before starting the next.",
+               f"{path.stem}-draft", out=out, steps=min(90, 20 + 25 * len(made)))
     text = path.read_text(encoding="utf-8")
     path.write_text(re.sub(r"(?m)^status:[^\r\n]*", "status: closed", text, count=1), encoding="utf-8")
     return [state.reload(b) for b in made]
@@ -1085,10 +1141,21 @@ def blocked_options(repo: Repo, bp: state.Blueprint, out=print) -> None:
 
 
 def revise_headless(repo: Repo, target: Path, instruction: str, bp: state.Blueprint | None = None,
-                    out=print) -> None:
+                    out=print, kind: str | None = "housekeeping", steps: int | None = None) -> None:
     _architect(repo, f"The human wants this change to {rel(repo, target)}: \"{instruction.strip()}\". Edit the "
                      f"file to do it, keeping its structure. New ambiguities go under its Open questions in the "
-                     f"format below.", f"{target.stem}-revise", bp, out=out, kind="housekeeping")
+                     f"format below.", f"{target.stem}-revise", bp, out=out, kind=kind, steps=steps)
+
+
+def finish_drafts(repo: Repo, bps: list[state.Blueprint], out=print) -> None:
+    """Drafts the architect didn't get to finish (it ran out of steps): one call per blueprint, on the
+    architect's own model, since this is drafting rather than an edit."""
+    for b in bps:
+        errs = state.validate(state.reload(b))
+        if errs:
+            revise_headless(repo, b.path, "Complete the missing parts: " + "; ".join(errs)
+                            + (f". Scope from the breakdown: {SCOPES[b.id]}" if b.id in SCOPES else ""),
+                            b, out, kind=None, steps=50)
 
 
 def plan_headless(repo: Repo, message: str, out=print) -> list[Path]:

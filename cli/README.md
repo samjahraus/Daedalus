@@ -5,7 +5,7 @@ One entry point for a repo that has `.daedalus/` in it. It drives the architect,
 ## Install
 
 ```powershell
-uv tool install --editable C:\Kalopsia\Daedalus\cli
+uv tool install --editable <path to this repo>\cli
 ```
 
 Editable means source changes apply without reinstalling. Run `daedalus` from anywhere inside a repo that contains `.daedalus/`.
@@ -69,6 +69,8 @@ Each agent turn re-sends the whole conversation, so a run costs roughly turns x 
 - **Type an id** (`BP-003`, `INTAKE-002`, or a plan's name) to open it: why it's where it is, a recommendation and a choice of options. **Enter takes the recommended option**, a letter picks another, or type your own answer. A blocked blueprint offers the architect's options; your answer is written under the blueprint's Decisions and it's unblocked. A draft offers approve-and-execute; a built one asks for your visual check; an accepted one offers the merge.
 - **`/execute [BP]`** runs everything planned (or one blueprint) through worker, verify and review. Anything Claude or Codex asks along the way, and your visual checks, come up right there as the same choice of options.
 - **`/create <idea>`**, or just type what you want in plain words: the architect reads the repo, proposes the breakdown and asks its follow-up questions; then it drafts the blueprints and you approve and execute them in one step.
+  - Daedalus creates each blueprint from its breakdown row before the architect fills it in: a short title (the full row text goes to the architect as the scope), risk from the row's risk column, `tags: [visual]` when that column says visual, `blocked_by` from the ids or the A/B/C letters the breakdown uses, the epic of the work it builds on (its folder goes there too), and intake refs.
+  - A drafting call gets 20 + 25 steps per blueprint and is told its budget, so it writes each blueprint before reading further. If it still runs out, the drafts aren't offered for approval: the recommended option is to have the architect finish them (on its own model, 50 steps each).
 - **`/patch <tiny fix>`** goes straight to the worker with your words as the whole brief: no architect call, approved because you asked for it, reviewed by a cheaper model (`routing.<role>.patch`, Sonnet low by default). It stays low risk and can't be visual. If the change touches more than `limits.patch_max_files` files (5), the pre-review fails and tells you to `/create` it instead.
 - **`/plan <idea>`** starts a plan document in `.daedalus/plans/`, or changes the one you mean ("add to the rewrite plan that we should include ..."). A plan becomes blueprints when you open it and pick "Turn it into blueprints".
 
