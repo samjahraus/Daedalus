@@ -81,6 +81,16 @@ A blueprint tagged `visual` (its look matters: UI, rendering, materials, texture
 
 **Never drive the screen.** No mouse or keyboard control, no desktop screenshots, no launching windows to look at. Every capture is a command in `visual.md` that renders off-screen or headless. If a change can't be captured that way, say so in the worklog; the human looks.
 
+## Git
+
+Workers and reviewers never branch, commit or push. Git goes through Daedalus, so it only ever touches a blueprint's own files:
+
+- `daedalus merge BP-NNN [--push | --no-push] [--leave-out FILE ...]` merges an accepted blueprint. It applies the nav delta and commits only what that blueprint changed: the files its worker runs edited, its folder under `.daedalus/work/`, and the nav it updated. Anything else uncommitted stays where it is.
+- `daedalus push` pushes the current branch (never forced). `git.push` in config.yaml can be `ask`, `auto` or `never`.
+- `daedalus cleanup` lists merged `bp/` branches, stale worktree records, deleted remote branches and old run caches; `--yes` removes them.
+
+A session driving Daedalus for the human (for example their own Claude session) may run these when the human asks for a merge, push or cleanup. Pushing is outward-facing: push only when the human asked for it or `git.push: auto` is set.
+
 ## When you're unsure
 
 Saying you don't know is always allowed. The architect lists open questions instead of guessing. The worker writes a `## Blocked` section in `worklog.md` and stops. The reviewer marks an item `unverified` rather than passing it.

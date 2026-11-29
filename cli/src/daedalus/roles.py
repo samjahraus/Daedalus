@@ -384,6 +384,10 @@ def card(repo: Repo, bp: state.Blueprint | None, role: str, res, outcome: str, o
     run = res.run if res else None
     scope = scope_checker(repo, bp)
     files = changed_rows(repo, run, before, scope)
+    if bp and role == "worker" and files:
+        # what the merge commit takes: only files this blueprint's runs changed, never the rest of the tree
+        bp.log({"type": "files", "by": "worker", "files": [r[0] for r in files if r[1] != "read"],
+                "already_dirty": sorted(r[0] for r in files if r[0] in before)})
     notes = list(notes or [])
     if any(r[4] for r in files):
         notes.append("Files outside the blueprint's nav nodes need a scope note in worklog.md, or precheck fails.")
@@ -1117,13 +1121,36 @@ def _open_list(repo: Repo, compact: bool = False, bp: state.Blueprint | None = N
 
 # ---------- merge ----------
 
-def merge(repo: Repo, bp_id: str, out=print) -> str:
+def merge(repo: Repo, bp_id: str, out=print, push: bool | None = None, leave_out: list[str] | None = None,
+          by: str = "you") -> str:
+    """Mark an accepted blueprint merged, apply its nav delta, commit only its files, and push when asked
+    (`push=True`) or when the repo says `git.push: auto`."""
+    from . import gitops
     bp = state.get(repo, bp_id)
     if bp.status != "accepted":
         raise Refused(f"{bp.id} is '{bp.status}'; only accepted blueprints merge")
     applied = apply_nav_delta(repo, bp)
-    state.transition(repo, bp.id, "merged", "you")
-    return f"{bp.id}: merged. Nav delta applied: {applied or 'nothing to apply'}. Merge the branch in git yourself."
+    state.transition(repo, bp.id, "merged", by)
+    msg = f"{bp.id}: merged. Nav delta applied: {applied or 'nothing to apply'}."
+    nav_files = [rel(repo, repo.root / "nav" / "nodes" / f"{n.strip()}.md") for n in applied.split(",") if n.strip()]
+    nav_files += [rel(repo, p) for p in (repo.root / "nav" / "routes").glob("*.md")
+                  if f"last_used: {bp.id}" in p.read_text(encoding="utf-8")] if (repo.root / "nav" / "routes").is_dir() else []
+    try:
+        sha = gitops.commit_merge(repo, state.reload(bp), nav_files, leave_out)
+    except Refused as e:
+        return msg + f" The commit failed ({e}); commit its files yourself."
+    if not sha:
+        return msg + (" Not committed (git.commit_on_merge is off)." if repo.is_git() else "")
+    msg += f" Committed {sha} on {gitops.branch(repo)}."
+    mode = gitops.settings(repo)["push"]
+    if push or (push is None and mode == "auto"):
+        try:
+            msg += " " + gitops.push(repo) + "."
+        except Refused as e:
+            msg += f" Push failed: {e}."
+    elif mode != "never":
+        msg += " `daedalus push` sends it."
+    return msg
 
 
 def apply_nav_delta(repo: Repo, bp: state.Blueprint) -> str:

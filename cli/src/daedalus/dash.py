@@ -178,7 +178,9 @@ def dashboard(repo: Repo, width: int | None = None):
             continue
         rows.append((GROUP_ORDER[d["group"]], b, d))
     rows.sort(key=lambda r: (r[0], r[1].id))
-    parts = [Text.assemble(("daedalus", "bold cyan"), ("  " + repo.top.name, "dim"))]
+    from . import gitops
+    gl = gitops.status_line(repo) if repo.is_git() else ""
+    parts = [Text.assemble(("daedalus", "bold cyan"), ("  " + repo.top.name, "dim"), ("   " + gl if gl else "", "dim"))]
     if run:
         parts.append(Text.assemble(("Now  ", "dim"), (f"{run}  {_loop_phase(repo)}", "bold bright_cyan")))
     intakes = [p for p in sorted((repo.root / "work").glob("INTAKE-*.md")) if read_doc(p)[0].get("status") != "closed"]
@@ -421,10 +423,31 @@ def open_blueprint(repo: Repo, b: state.Blueprint, ask, out, during_execute: boo
         body = ""
         if rev:
             body = " ".join(section(strip_comments(rev[2].read_text(encoding="utf-8")), "Summary").split())[:600]
-        pick = wizard("Merge it?", [("A", "Merge", True), ("B", "Not yet", False)], ask, out, body=body, custom=None)
-        if pick == "A":
-            return roles.merge(repo, b.id, out)
-        return ""
+        from . import gitops
+        files, mixed = gitops.blueprint_files(repo, b) if repo.is_git() else ([], [])
+        code = [f for f in files if not f.startswith(".daedalus/")]
+        if code:
+            body += ("\n\n" if body else "") + f"The merge commits {len(code)} file{'s' if len(code) != 1 else ''} " \
+                    f"this blueprint changed (and its records), nothing else: " + ", ".join(code[:8]) \
+                    + (" ..." if len(code) > 8 else "")
+        pick = wizard("Merge it?", [("A", "Merge and commit", True), ("B", "Not yet", False)], ask, out, body=body,
+                      custom=None)
+        if pick != "A":
+            return ""
+        leave = []
+        if mixed:
+            k = wizard("Some files had changes before the worker started", [
+                ("A", "Commit them as they are now", True), ("B", "Leave them out of the commit", False)], ask, out,
+                body="These already had uncommitted changes (maybe yours) when the worker edited them: "
+                     + ", ".join(mixed) + ". The commit takes the whole file.", custom=None)
+            leave = mixed if k == "B" else []
+        mode = gitops.settings(repo)["push"]
+        push = None
+        if mode == "ask" and repo.is_git():
+            k = wizard(f"Push {gitops.branch(repo)} after the commit?", [("A", "Push", True), ("B", "Not now", False)],
+                       ask, out, custom=None)
+            push = k == "A"
+        return roles.merge(repo, b.id, out, push=push, leave_out=leave)
 
     if d["label"] == "Needs your call":
         s = roles.step_up_pending(repo, b)

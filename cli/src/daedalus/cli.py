@@ -594,8 +594,18 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("init", help="architect profiles the repo and builds the nav skeleton")
     s.add_argument("--dry-run", action="store_true")
 
-    s = sub.add_parser("merge", help="mark an accepted blueprint merged and apply its nav delta")
+    s = sub.add_parser("merge", help="merge an accepted blueprint: apply its nav delta and commit only its files")
     s.add_argument("id")
+    s.add_argument("--push", action="store_true", help="push the branch after the commit")
+    s.add_argument("--no-push", action="store_true", help="don't push, even with git.push: auto")
+    s.add_argument("--leave-out", nargs="*", default=[], help="files to keep out of the commit")
+    s.add_argument("--by", default="you", help=argparse.SUPPRESS)
+
+    s = sub.add_parser("push", help="push the current branch to the configured remote (never forced)")
+
+    s = sub.add_parser("cleanup", help="delete merged bp/ branches, prune worktrees and remote refs, drop old run caches")
+    s.add_argument("--yes", action="store_true", help="do it (without this, only lists what it would do)")
+    s.add_argument("--days", type=int, default=None, help="keep run caches newer than this (default git.cache_days, 14)")
 
     s = sub.add_parser("precheck", help="run the deterministic pre-review checks")
     s.add_argument("id")
@@ -766,7 +776,20 @@ def run(ctx: Ctx, argv: list[str], ask=input, out=print) -> None:
     elif cmd == "init":
         out(roles.init(repo, True, a.dry_run, out))
     elif cmd == "merge":
-        out(roles.merge(repo, a.id, out))
+        out(roles.merge(repo, a.id, out, push=True if a.push else False if a.no_push else None,
+                        leave_out=a.leave_out, by=a.by))
+    elif cmd == "push":
+        from . import gitops
+        out(gitops.push(repo))
+    elif cmd == "cleanup":
+        from . import gitops
+        if a.yes:
+            done = gitops.cleanup(repo, a.days)
+            out("\n".join(done) or "nothing to clean up")
+        else:
+            plan = gitops.cleanup_plan(repo, a.days)
+            out("\n".join(f"  would {'delete branch' if k == 'branch' else k}: {t}" for k, t in plan)
+                + "\n  daedalus cleanup --yes does it" if plan else "nothing to clean up")
     elif cmd == "precheck":
         out(checks.render(checks.precheck(repo, a.id)))
     elif cmd == "pack":
@@ -799,7 +822,7 @@ def run(ctx: Ctx, argv: list[str], ask=input, out=print) -> None:
 # ---------- shell ----------
 
 COMMANDS = ["execute", "plan", "patch", "doctor", "status", "metrics", "new", "approve", "mark", "note", "call", "verify", "work", "review", "create", "draft",
-            "init", "merge", "precheck", "pack", "nav", "resume", "watch", "replay", "proxy", "run", "record", "help", "quit"]
+            "init", "merge", "push", "cleanup", "precheck", "pack", "nav", "resume", "watch", "replay", "proxy", "run", "record", "help", "quit"]
 
 
 def _session(repo: Repo):
@@ -834,6 +857,7 @@ recommend, and a choice of options. Enter takes the recommended one.
   /patch <tiny fix>  straight to the worker, no architect call, cheaper review (small, low-risk changes only)
   /plan <idea>       start or change a plan document ("add to the rewrite plan that ...")
   anything else      in plain words, the same as /create
+  /merge <BP>        commit only that blueprint's files (asks before pushing)  ·  /push  ·  /cleanup
 
   Enter on its own redraws the dashboard. The old commands still work: /verify, /review, /merge, /metrics,
   /replay, /nav, /precheck ... (/commands lists them). /quit leaves."""

@@ -89,7 +89,9 @@ A status changed by hand in a blueprint file no longer matches its `events.jsonl
 | `/verify <BP> [tiers]` | Runs the pending gate tiers from `project.md`, compacts errors, records results; human tiers show the checklist and ask |
 | `/precheck <BP>` | The scripted pre-review: scope, nav delta, ADRs, gates on current code, criteria |
 | `/review <BP>` | Pre-review, then the reviewer writes `review-N.md`; the verdict moves the status |
-| `/merge <BP>` | Marks merged and applies the nav delta (gotchas, routes). Git merge stays yours |
+| `/merge <BP> [--push\|--no-push] [--leave-out F ...]` | Marks merged, applies the nav delta (gotchas, routes) and commits only that blueprint's files (what its worker changed, its records, the nav it updated) with a message from its title, goal and review. Files that already had your changes when the worker edited them are flagged, and the dashboard asks whether to include them. Pushes per `git.push` (`ask` asks on the dashboard, `auto`, `never`) |
+| `/push` | Pushes the current branch to `git.remote` (sets the upstream the first time; never forced). The dashboard header shows the branch and how many commits are waiting |
+| `/cleanup [--yes] [--days N]` | Lists, then with `--yes` does: delete merged `bp/` branches (`git branch -d`, so unmerged ones are refused), prune stale worktree records and deleted remote branch refs, drop run transcripts, packs and logs older than `git.cache_days` (14) |
 | `/resume <BP>` | Recent events, blocked/handoff notes, latest review, next step |
 | `/watch [BP]` | Follow a run in progress from another terminal (Ctrl-C stops watching, not the run) |
 | `/replay [BP] [n\|list]` | Replay a finished run step by step; 1 is the latest |

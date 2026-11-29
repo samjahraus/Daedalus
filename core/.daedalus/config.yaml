@@ -85,6 +85,15 @@ budgets:
   invariants_lines: 60
   node_lines: 80
 
+# Git. A merge commits only the blueprint's files (what its worker changed, its records, the nav it updated),
+# never the rest of your tree, and nothing is ever force-pushed. Every step is a plain command (daedalus merge BP
+# --push, daedalus push, daedalus cleanup --yes), so you or an AI session driving Daedalus can run it.
+git:
+  commit_on_merge: true
+  push: ask          # ask: the dashboard asks after each merge  ·  auto: push after every merge commit  ·  never
+  remote: origin
+  cache_days: 14     # daedalus cleanup drops run transcripts, packs and logs older than this
+
 worktrees:
   mode: slots       # slots = reuse warm worktrees (UE); fresh = one per blueprint; in_place = main checkout
   root: C:/dw       # keep short on Windows
