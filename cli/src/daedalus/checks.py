@@ -21,11 +21,41 @@ def diff_base(repo: Repo, bp: state.Blueprint) -> str | None:
         return str(bp.meta["base"])
     if not repo.is_git():
         return None
+    # Blueprints work in place on the current branch and never commit before the merge, so their work is
+    # everything since the commit HEAD was at when this attempt started, not since the branch left main (that
+    # would count every commit already on a feature branch as theirs).
+    start = next((e for e in reversed(bp.events()) if e.get("type") == "transition" and e.get("to") == "in_progress"
+                  and e.get("from") != "implemented"), None)
+    if start:
+        if start.get("base"):
+            return str(start["base"])
+        if start.get("ts"):       # started before bases were recorded: the last commit before it started
+            sha = repo.git("rev-list", "-1", f"--before={start['ts']}", "HEAD", check=False)
+            if sha and " " not in sha:
+                return sha
     base_branch = repo.config.get("base_branch", "main")
     branch = repo.git("rev-parse", "--abbrev-ref", "HEAD", check=False)
     if branch == base_branch or bp.meta.get("branch") == base_branch:
         return None   # working on the base branch: only uncommitted changes belong to the blueprint
     return repo.git("merge-base", "HEAD", base_branch, check=False) or None
+
+
+def own_files(repo: Repo, bp: state.Blueprint, base: str | None) -> tuple[list[str], list[str]]:
+    """(files this blueprint changed, files it shares with another open blueprint). Blueprints work in place in
+    one checkout, so a later one's uncommitted edits sit beside an earlier one's until it merges: files only another
+    open blueprint's worker recorded editing belong to that one. Files nobody recorded (written by a tool or a
+    script) still count, so nothing slips through unchecked."""
+    changed = repo.changed_files(base)
+
+    def recorded(b: state.Blueprint) -> set[str]:
+        return {f for e in b.events() if e.get("type") == "files" for f in e.get("files") or []}
+    mine = recorded(bp)
+    theirs: set[str] = set()
+    for o in state.all_blueprints(repo):
+        if o.id != bp.id and o.status not in ("merged", "abandoned", "draft", "approved"):
+            theirs |= recorded(o)
+    own = [f for f in changed if f in mine or f not in theirs]
+    return own, sorted(f for f in own if f in theirs)
 
 
 def precheck(repo: Repo, bp_id: str) -> list[Check]:
@@ -52,7 +82,10 @@ def precheck(repo: Repo, bp_id: str) -> list[Check]:
 
     # scope: touched files against the listed nodes, with worklog scope notes as the escape hatch (INV-01)
     base = diff_base(repo, bp)
-    touched = repo.changed_files(base)
+    touched, shared = own_files(repo, bp, base)
+    if shared:
+        out.append(Check("shared files", True, "also edited by another open blueprint (review them with care; "
+                         "they merge with whichever is merged first): " + ", ".join(shared)))
     nodes = nav.load_nodes(repo)
     listed = set(bp.lst("nav"))
     worklog = (bp.dir / "worklog.md").read_text(encoding="utf-8") if (bp.dir / "worklog.md").is_file() else ""

@@ -670,7 +670,7 @@ def review(repo: Repo, bp_id: str, dry_run: bool = False, over_budget: bool = Fa
     base = checks.diff_base(repo, bp)
     diff = repo.diff_text(base, limit_chars=int(repo.config["pack_budgets"].get("call", 40000)) * 3)
     n = bp.reviews_done() + 1
-    changed = [f for f in repo.changed_files(base) if not f.startswith(".daedalus/")]
+    changed = [f for f in checks.own_files(repo, bp, base)[0] if not f.startswith(".daedalus/")]
     captures = latest_captures(bp)
     p = packs.build(repo, "reviewer", bp,
                     extra=[("pre-review results (facts; don't redo these)", checks.render(results))]

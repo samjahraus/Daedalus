@@ -309,6 +309,12 @@ def transition(repo: Repo, bp_id: str, target: str, by: str, note: str | None = 
     previous = bp.status
     set_field(bp.path, "status", target)
     ev = {"type": "transition", "by": by, "from": previous, "to": target}
+    if target == "in_progress" and previous != "implemented" and repo.is_git():
+        # where this attempt's work starts: its diff, scope check and review are measured from here, so commits
+        # already on the branch (other work, earlier blueprints) are never counted as this blueprint's
+        head = repo.git("rev-parse", "HEAD", check=False)
+        if head and " " not in head:
+            ev["base"] = head
     if note:
         ev["note"] = note
     bp.log(ev)

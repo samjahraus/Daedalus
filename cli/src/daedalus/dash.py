@@ -51,6 +51,9 @@ def describe(repo: Repo, b: state.Blueprint, status_of: dict, running: str | Non
         waiting = [x for x in b.lst("blocked_by") if status_of.get(x) not in state.DONE_FOR_DEPS]
         if waiting:
             return _d("Waiting", "dim", f"on {', '.join(waiting)}", "later")
+        holder = checkout_holder(repo, b, status_of)
+        if holder:
+            return _d("Planned", "cyan", f"starts after {holder} is merged (one checkout)", "ready")
         return _d("Planned", "cyan", "ready to execute", "ready")
     if st == "in_progress":
         last = _last_transition(b)
@@ -651,12 +654,37 @@ def plan(repo: Repo, message: str, ask, out) -> str:
     return msg
 
 
+UNMERGED = ("in_progress", "implemented", "in_review", "changes_requested", "accepted", "escalated")
+
+
+def checkout_holder(repo: Repo, b: state.Blueprint, status_of: dict) -> str | None:
+    """The blueprint whose unmerged work is in the checkout, when `b` would have to start beside it. Blueprints
+    work in place in one checkout, so a second one started before the first merges mixes their edits: the first's
+    verify goes stale, and its review and scope check see the second's files. One at a time until merged
+    (`limits.one_at_a_time: false` turns this off)."""
+    if b.status != "approved" or (repo.config.get("limits") or {}).get("one_at_a_time") is False:
+        return None
+    for i, s in sorted(status_of.items()):
+        if i == b.id or s not in UNMERGED:
+            continue
+        if s == "escalated":
+            # stopped and waiting on you: it holds the checkout only if its worker's edits are still there
+            o = state.get(repo, i)
+            files = {f for e in o.events() if e.get("type") == "files" for f in e.get("files") or []}
+            if not files & set(repo.changed_files(None)):
+                continue
+        return i
+    return None
+
+
 def runnable(repo: Repo, b: state.Blueprint, status_of: dict) -> bool:
     if b.hand_edited or b.status not in ("approved", "in_progress", "changes_requested", "implemented", "in_review"):
         return False
     if roles.step_up_pending(repo, b):
         return False
     if b.status == "approved" and any(status_of.get(x) not in state.DONE_FOR_DEPS for x in b.lst("blocked_by")):
+        return False
+    if checkout_holder(repo, b, status_of):
         return False
     return True
 
