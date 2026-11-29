@@ -4,6 +4,9 @@ version: 1
 # Lean mode: agents run without your own MCP servers, skills and plugins, with only the tools their role uses
 # (they cost tokens on every turn). Keep what this project needs here for every role, or per role with
 # `keep: {...}` on its line under roles (lists add up). `lean: false` on a role gives it your full setup.
+# Permissions: agents run in auto mode. Claude: --permission-mode auto (its classifier approves safe actions,
+# refuses risky ones). Codex: approvals go to its automatic reviewer (what --approve-for-me does). Set
+# `permission_mode: acceptEdits` or `auto_review: false` on a role to change it.
 lean:
   keep:
     mcp: []             # MCP server names from your Claude/Codex config or this repo's .mcp.json, e.g. [tokensave]

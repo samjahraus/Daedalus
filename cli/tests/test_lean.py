@@ -36,6 +36,8 @@ def test_claude_lean_flags():
     for flag in ("--strict-mcp-config", "--disable-slash-commands", "--exclude-dynamic-system-prompt-sections"):
         assert flag in cmd, flag
     assert cmd[cmd.index("--tools") + 1] == "Read,Write"
+    assert cmd[cmd.index("--permission-mode") + 1] == "auto"
+    assert "auto" in harness.ClaudeCode().interactive_cmd({"bin": exe}, "go", Path("."))
     assert "--strict-mcp-config" not in harness.ClaudeCode().headless_cmd({"bin": exe, "lean": False}, Path("."), Path("x"))
     res = harness.ClaudeCode().resume_cmd({"bin": exe}, Path("."), Path("x"), "s1")
     assert res[2:4] == ["--resume", "s1"] and "--tools" in res
@@ -72,6 +74,11 @@ def test_codex_lean_flags():
         cmd = harness.Codex().headless_cmd({"bin": sys.executable}, Path("."), Path("x"))
         assert "mcp_servers.tokensave.enabled=false" in cmd and "mcp_servers.headroom.enabled=false" in cmd
         assert "features.plugins=false" in cmd and cmd[-1] == "-"
+        assert 'approvals_reviewer="auto_review"' in cmd and 'approval_policy="on-request"' in cmd
+        assert 'approvals_reviewer="auto_review"' in harness.Codex().resume_cmd({"bin": sys.executable}, Path("."),
+                                                                                Path("x"), "s1")
+        assert 'approvals_reviewer="auto_review"' not in harness.Codex().headless_cmd(
+            {"bin": sys.executable, "auto_review": False}, Path("."), Path("x"))
         res = harness.Codex().resume_cmd({"bin": sys.executable}, Path("."), Path("x"), "s1")
         assert "features.apps=false" in res and res[-1] == "-"
         assert "features.plugins=false" not in harness.Codex().headless_cmd({"bin": sys.executable, "lean": False},

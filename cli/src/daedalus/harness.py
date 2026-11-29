@@ -221,6 +221,11 @@ class Harness:
 
 LEAN_TOOLS = ["Read", "Edit", "Write", "Glob", "Grep", "Bash"]
 
+# Auto mode by default: Claude's classifier approves safe actions and refuses risky ones, and Codex routes
+# sandbox escalations to its automatic reviewer, so a headless run neither stalls on a prompt nobody can answer
+# nor gets a blanket bypass. `permission_mode:` / `auto_review: false` on a role changes it.
+PERMISSION_MODE = "auto"
+
 # Codex features that add tools a Daedalus worker never uses (each tool's schema is sent every turn)
 CODEX_LEAN_FEATURES = ["plugins", "apps", "browser_use", "computer_use", "image_generation"]
 
@@ -272,7 +277,7 @@ class ClaudeCode(Harness):
     def headless_cmd(self, cfg, cwd, last_msg):
         lean, allow = self._lean(cfg, Path(cwd), Path(last_msg).parent)
         cmd = [_exe("claude", cfg), "-p", "--output-format", "stream-json", "--verbose", *self._common(cfg),
-               "--permission-mode", str(cfg.get("permission_mode", "acceptEdits")), *lean]
+               "--permission-mode", str(cfg.get("permission_mode", PERMISSION_MODE)), *lean]
         # headless can't ask, so name what it may run (file tools, kept MCP servers)
         allowed = [str(t) for t in cfg.get("allowed_tools") or []] + allow
         if allowed:
@@ -309,7 +314,8 @@ class ClaudeCode(Harness):
         return args + ["--tools", ",".join(tools)], allow
 
     def interactive_cmd(self, cfg, prompt, cwd):
-        return [_exe("claude", cfg), *self._common(cfg), prompt]
+        return [_exe("claude", cfg), *self._common(cfg), "--permission-mode",
+                str(cfg.get("permission_mode", PERMISSION_MODE)), prompt]
 
 
     def interactive(self, cfg, prompt, cwd):
@@ -327,6 +333,9 @@ class Codex(Harness):
             args += ["-c", f'model_reasoning_effort="{cfg["effort"]}"']
         if cfg.get("_arm"):
             args += proxy.codex_args(cfg["_arm"])
+        if cfg.get("auto_review", True) is not False:
+            # what `--approve-for-me` does, as config so `exec resume` (which lacks the flag) gets it too
+            args += ["-c", 'approval_policy="on-request"', "-c", 'approvals_reviewer="auto_review"']
         return args
 
     def _roots(self, cfg) -> list[str]:
