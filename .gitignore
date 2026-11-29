@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.daedalus/.cache/
+.claude/settings.local.json

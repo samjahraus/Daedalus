@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Blueprint frontmatter",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "title", "status", "risk", "blocked_by", "nav", "adrs", "verify", "branch"],
+  "properties": {
+    "id":         { "type": "string", "pattern": "^BP-\d{3,}$" },
+    "title":      { "type": "string", "minLength": 1 },
+    "kind":       { "enum": ["blueprint", "spike"] },
+    "epic":       { "type": "string", "pattern": "^(EP-\d{2,}|none)$" },
+    "status":     { "enum": ["draft", "approved", "in_progress", "implemented", "in_review", "changes_requested", "accepted", "merged", "escalated", "abandoned"] },
+    "risk":       { "enum": ["low", "med", "high"] },
+    "timebox":    { "type": "string" },
+    "blocked_by": { "type": "array", "items": { "type": "string", "pattern": "^BP-\d{3,}$" } },
+    "intake":     { "type": "array", "items": { "type": "string", "pattern": "^INTAKE-\d{3,}#\d+$" } },
+    "nav":        { "type": "array", "items": { "type": "string" } },
+    "adrs":       { "type": "array", "items": { "type": "string", "pattern": "^ADR-\d{3,}$" } },
+    "verify":     { "type": "array", "items": { "enum": ["fast", "full", "visual"] } },
+    "branch":     { "type": "string" }
+  }
+}

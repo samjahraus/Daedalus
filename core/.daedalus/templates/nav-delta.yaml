@@ -1,0 +1,17 @@
+# Nav changes from this blueprint. Applied to nav/ by the CLI on merge.
+# Only the curated layer; files/deps/symbols come from `nav sync`.
+blueprint: BP-000
+
+nodes:
+  # one entry per node the diff touches (the pre-review checks coverage)
+  - id: module-id
+    purpose: null          # new text, or null to keep
+    entry: null
+    gotchas_add: []        # short, specific, true for the next reader
+    gotchas_remove: []
+
+new_nodes: []              # nodes for code no node covered: { id, purpose, entry, files }
+
+route:                     # the path that worked for this kind of task, or null
+  task_type: null          # e.g. add-render-pass
+  steps: []                # ordered files or nodes to read and edit

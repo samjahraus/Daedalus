@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Review frontmatter",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["blueprint", "cycle", "verdict"],
+  "properties": {
+    "blueprint":      { "type": "string", "pattern": "^BP-\d{3,}$" },
+    "cycle":          { "type": "integer", "minimum": 1 },
+    "verdict":        { "enum": ["accept", "changes_requested"] },
+    "reviewer_model": { "type": "string" },
+    "commit":         { "type": "string" }
+  }
+}

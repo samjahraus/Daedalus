@@ -1,0 +1,122 @@
+"""Deterministic pre-review (D-07). Everything a script can judge is judged here, before any model call."""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+from . import nav, state
+from .repo import Refused, Repo, read_doc, section
+
+
+@dataclass
+class Check:
+    name: str
+    ok: bool
+    detail: str
+
+
+def diff_base(repo: Repo, bp: state.Blueprint) -> str | None:
+    """What the blueprint's diff is measured against."""
+    if bp.meta.get("base"):
+        return str(bp.meta["base"])
+    if not repo.is_git():
+        return None
+    base_branch = repo.config.get("base_branch", "main")
+    branch = repo.git("rev-parse", "--abbrev-ref", "HEAD", check=False)
+    if branch == base_branch or bp.meta.get("branch") == base_branch:
+        return None   # working on the base branch: only uncommitted changes belong to the blueprint
+    return repo.git("merge-base", "HEAD", base_branch, check=False) or None
+
+
+def precheck(repo: Repo, bp_id: str) -> list[Check]:
+    bp = state.get(repo, bp_id)
+    out: list[Check] = []
+
+    # template
+    errs = state.validate(bp)
+    out.append(Check("blueprint valid", not errs, "; ".join(errs) or "required fields and sections present"))
+    for name in ("worklog.md", "nav-delta.yaml"):
+        out.append(Check(f"{name} present", (bp.dir / name).is_file(), str(bp.dir / name)))
+
+    # ADRs
+    bad = []
+    for adr in bp.lst("adrs"):
+        hit = next((repo.root / "decisions").glob(f"{adr}*.md"), None)
+        if not hit:
+            bad.append(f"{adr} missing")
+            continue
+        meta, _ = read_doc(hit)
+        if meta.get("status") != "locked":
+            bad.append(f"{adr} is {meta.get('status')}")
+    out.append(Check("cited ADRs locked", not bad, "; ".join(bad) or f"{len(bp.lst('adrs'))} cited, all locked"))
+
+    # scope: touched files against the listed nodes, with worklog scope notes as the escape hatch (INV-01)
+    base = diff_base(repo, bp)
+    touched = repo.changed_files(base)
+    nodes = nav.load_nodes(repo)
+    listed = set(bp.lst("nav"))
+    worklog = (bp.dir / "worklog.md").read_text(encoding="utf-8") if (bp.dir / "worklog.md").is_file() else ""
+    out_of_scope, unexplained, touched_nodes = [], [], set()
+    for f in touched:
+        o = nav.owner(nodes, f)
+        if o:
+            touched_nodes.add(o.id)
+        if o and o.id in listed:
+            continue
+        where = f"node {o.id}" if o else "no node"
+        out_of_scope.append(f"{f} ({where})")
+        if f not in worklog and f.rsplit("/", 1)[-1] not in worklog:
+            unexplained.append(f"{f} ({where})")
+    detail = (f"{len(touched)} files changed vs {base or 'HEAD'}; "
+              + (f"outside scope without a worklog scope note: {', '.join(unexplained)}" if unexplained
+                 else f"{len(out_of_scope)} outside scope, all explained in worklog" if out_of_scope
+                 else "all inside the listed nodes"))
+    if bp.is_patch:
+        from .roles import patch_max_files
+        cap = patch_max_files(repo)
+        code_files = [f for f in touched if not f.startswith(".daedalus/")]
+        ok = len(code_files) <= cap
+        out.append(Check("patch size", ok, f"{len(code_files)} files changed (patch cap {cap})" if ok else
+                         f"{len(code_files)} files changed, over the patch cap of {cap}: too big for a patch. Drop it "
+                         f"and ask for it with /create, so the architect specs it"))
+    else:
+        out.append(Check("scope (INV-01)", not unexplained, detail))
+
+    # nav delta covers every node the diff touched
+    delta = (bp.dir / "nav-delta.yaml").read_text(encoding="utf-8") if (bp.dir / "nav-delta.yaml").is_file() else ""
+    missing = sorted(n for n in touched_nodes | listed
+                     if not re.search(rf"(?m)^\s*-?\s*id:\s*{re.escape(n)}\s*$", delta))
+    if bp.is_spike:
+        missing = []
+    out.append(Check("nav-delta covers touched nodes", not missing,
+                     f"missing: {', '.join(missing)}" if missing else "every touched or listed node has an entry"))
+
+    # verify gates on this exact code
+    pend = state.pending_tiers(repo, bp, None, "review")
+    code = repo.code_id()
+    last = {}
+    for e in bp.attempt():
+        if e.get("type") == "verify":
+            last[e.get("tier")] = e
+    stale = [t for t in state.required_tiers(repo, bp, "review")
+             if t in last and last[t].get("commit") not in (None, code)]
+    out.append(Check("verify gates passed", not pend,
+                     f"pending: {', '.join(pend)}" if pend else
+                     f"{', '.join(state.required_tiers(repo, bp, 'review')) or 'none required'} passed"))
+    out.append(Check("verified code is current", not stale,
+                     f"code is now {code}; stale tiers: " + ", ".join(f"{t}@{last[t].get('commit')}" for t in stale)
+                     if stale else f"all gates ran on {code}"))
+
+    # acceptance criteria exist and are checkable-looking
+    acs = re.findall(r"(?m)^\s*-\s*\[[ x]\]\s*(AC-\d+)", section(bp.text, "Acceptance criteria"))
+    if not bp.is_spike:
+        out.append(Check("acceptance criteria listed", bool(acs), f"{len(acs)} criteria" if acs else "none found"))
+    return out
+
+
+def passed(checks: list[Check]) -> bool:
+    return all(c.ok for c in checks)
+
+
+def render(checks: list[Check]) -> str:
+    return "\n".join(f"[{'ok' if c.ok else 'FAIL':>4}] {c.name}: {c.detail}" for c in checks)

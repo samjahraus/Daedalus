@@ -1,0 +1,93 @@
+# Daedalus config. Generic defaults; override per project.
+version: 1
+
+# Lean mode: agents run without your own MCP servers, skills and plugins, with only the tools their role uses
+# (they cost tokens on every turn). Keep what this project needs here for every role, or per role with
+# `keep: {...}` on its line under roles (lists add up). `lean: false` on a role gives it your full setup.
+lean:
+  keep:
+    mcp: []             # MCP server names from your Claude/Codex config or this repo's .mcp.json, e.g. [tokensave]
+    tools: []           # extra Claude built-in tools, e.g. [WebFetch]
+    skills: false       # true keeps Claude's skills and slash commands
+    codex_features: []  # Codex features to leave on, e.g. [browser_use]; [plugins] for a plugin's MCP server
+
+roles:
+  architect: { cli: claude, model: opus,   effort: medium }
+  worker:    { cli: codex, model: gpt-6.2-sol, effort: medium }  # tune from metrics
+  reviewer:  { cli: claude, model: opus,   effort: medium }  # keep a different model from the worker
+  gardener:  { cli: claude, model: haiku,  effort: low }
+  intake:    { cli: claude, model: sonnet, effort: medium }
+
+# Context-compression proxy. Add `proxy: ab` to a role to A/B it (about half the blueprints go through Headroom,
+# assigned by id), `proxy: headroom` to always use it, or leave it off. Compare with `daedalus metrics --ab`.
+# Keep the reviewer off: it should read the exact code.
+proxy:
+  headroom: { port: 8787, start: auto, args: [--mode, cache] }   # start: never = you run the proxy yourself
+
+# Model and effort per blueprint risk. A role listed here takes its tier's settings over the line in roles;
+# a worker that's struggling (verify failed twice, or changes requested) stops and asks you before it runs on the
+# next tier up; nothing escalates without your OK.
+routing:
+  worker:
+    patch: { model: gpt-6.2-sol,  effort: low }    # /patch: tiny changes, no architect
+    low:  { model: gpt-6.2-sol,   effort: low }
+    med:  { model: gpt-6.2-sol,   effort: medium }
+    high: { model: gpt-6.2-astra, effort: low }
+  reviewer:
+    patch: { model: sonnet, effort: low }
+    low:  { model: opus, effort: low }
+    med:  { model: opus, effort: medium }
+    high: { model: opus, effort: medium }
+  architect:
+    housekeeping: { model: sonnet, effort: low }   # applying a choice you made, filling gaps in a doc
+
+limits:
+  max_review_cycles: 3
+  max_verify_retries: 5
+  parallel_workers: 1 # raise only after nav deltas (D-03) are in use
+  patch_max_files: 5  # a /patch that changes more files is sent back to /create
+  max_resumes: 2      # a retry resumes the worker's last session (same model) up to this many times in a row
+  resume_across: true # a blueprint's first run continues a related one's recent worker session
+  terse: true         # low-risk work: short worklog and review prose (code is unchanged)
+  digest: true        # worker packs list each nav node's declarations (no file reads to find names)
+  max_context_pct: 50 # a run past this share of the model's window stops; the next starts fresh with a handover
+  resume_max_context_pct: 35  # a retry or hand-off resumes only a session smaller than this
+  max_steps:          # tool steps before a run is stopped and handed back to you
+    worker: 60
+    reviewer: 25
+    architect: 30
+
+# Who approves what. Merge always stays with you.
+# auto_if_from_intake: skip blueprint approval when the intake breakdown that produced it was approved.
+gates:
+  low:  { approve: you, merge: you }   # set approve: auto_if_from_intake to speed up (D-11)
+  med:  { approve: you, merge: you }
+  high: { approve: you, critique: second_model, merge: you }
+
+# Verify tiers required before review, by risk.
+verify_gates:
+  low:  [fast, full]
+  med:  [fast, full]
+  high: [fast, full, visual]
+
+# Token caps per context pack layer.
+pack_budgets:
+  core: 6000        # layers 1-2: manual, role, invariants, ADR index
+  project: 4000     # layer 3: project.md, nav index
+  blueprint: 20000  # layer 4: epic, cited ADRs, nav nodes, routes
+  call: 40000       # layer 5: blueprint, review/errors, diff
+  digest: 1200      # per nav node: its API digest, inside blueprint
+  files: 8000       # source files a blueprint names (worker) or changes (reviewer), inside call
+
+# Size caps for hot files (health check).
+budgets:
+  nav_index_lines: 60
+  invariants_lines: 60
+  node_lines: 80
+
+worktrees:
+  mode: slots       # slots = reuse warm worktrees (UE); fresh = one per blueprint; in_place = main checkout
+  root: C:/dw       # keep short on Windows
+  count: 2
+
+notify: [escalated, accepted, open_questions]

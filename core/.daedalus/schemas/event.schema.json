@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "events.jsonl line",
+  "description": "One line per transition, verify run or agent call. Append-only; the blueprint's status is the last transition's 'to'.",
+  "type": "object",
+  "required": ["ts", "type", "by"],
+  "properties": {
+    "ts":   { "type": "string", "format": "date-time" },
+    "type": { "enum": ["transition", "verify", "call", "note"] },
+    "by":   { "enum": ["you", "architect", "worker", "reviewer", "gardener", "cli"] },
+    "from": { "type": "string" },
+    "to":   { "type": "string" },
+    "tier":   { "enum": ["fast", "full", "visual"] },
+    "result": { "enum": ["pass", "fail"] },
+    "commit": { "type": "string" },
+    "errors": { "type": "integer", "minimum": 0 },
+    "cli":    { "type": "string" },
+    "model":  { "type": "string" },
+    "effort": { "type": "string" },
+    "tokens": {
+      "type": "object",
+      "properties": {
+        "in": { "type": "integer" }, "out": { "type": "integer" }, "cached": { "type": "integer" }
+      }
+    },
+    "duration_s": { "type": "number" },
+    "note": { "type": "string" }
+  }
+}

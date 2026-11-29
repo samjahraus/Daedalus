@@ -1,0 +1,80 @@
+"""Offline checks that contexts stay small: the live context cap, the handover after it, fresh retries after a big
+run, and the architect pack's budget. Run: uv run python tests/test_context.py"""
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from daedalus import events, harness, pack as packs, roles, state  # noqa: E402
+from test_lean import make_repo  # noqa: E402
+
+FIX = Path(__file__).resolve().parent / "fixtures"
+
+
+class Fake(harness.Harness):
+    name = "codex"
+
+    def headless_cmd(self, cfg, cwd, last_msg):
+        return [sys.executable, str(FIX / "fake_agent.py"), str(FIX / "codex-exec.jsonl"), "0.02"]
+
+
+def test_context_cap_stops_a_run():
+    with tempfile.TemporaryDirectory() as d:
+        run = events.Run("codex")
+        run.base_tokens = 5000
+        res = Fake().headless({"max_context": 5100}, "pack", Path(d), Path(d) / "t.jsonl", run)
+        assert res.capped and res.capped_by == "context" and res.exit_code == 124 and "context cap" in run.errors[-1]
+    with tempfile.TemporaryDirectory() as d:
+        res = Fake().headless({"max_context": 10_000_000}, "pack", Path(d), Path(d) / "t.jsonl", events.Run("codex"))
+        assert not res.capped
+
+
+def test_handover_after_a_cap():
+    r = make_repo()
+    b = roles.patch_blueprint(r, "Add a flag")
+    assert roles.handover(r, b) == ""
+    (r.top / "app.py").write_text("x = 1\n", encoding="utf-8")
+    b.log({"type": "call", "by": "worker", "cli": "codex", "model": "gpt-6.2-sol", "exit": 124, "session": "s",
+           "capped": 237000, "capped_by": "context", "last_said": "flag parsed, tests next"})
+    h = roles.handover(r, b)
+    assert "filled its context" in h and "`app.py`" in h and "tests next" in h and len(h) < 1200
+    # a capped run is never resumed: the next run is fresh, with the handover
+    assert roles.resume_plan(r, state.reload(b), {"cli": "codex", "model": "gpt-6.2-sol"})[0] is None
+
+
+def test_retry_starts_fresh_after_a_big_run():
+    r = make_repo()
+    b = roles.patch_blueprint(r, "Add a flag")
+    cfg = {"cli": "codex", "model": "gpt-6.2-sol"}
+    call = {"type": "call", "by": "worker", "cli": "codex", "model": "gpt-6.2-sol", "exit": 0, "session": "s"}
+    b.log({**call, "metrics": {"context_pct": 20}})
+    assert roles.resume_plan(r, state.reload(b), cfg)[0] == "s"
+    b.log({**call, "metrics": {"context_pct": 48}})
+    got = roles.resume_plan(r, state.reload(b), cfg)
+    assert got[0] is None and "48%" in got[1]
+    r.config["limits"]["resume_max_context_pct"] = 60
+    assert roles.resume_plan(r, state.reload(b), cfg)[0] == "s"
+
+
+def test_architect_pack_shrinks_lists_over_budget():
+    r = make_repo()
+    for i in range(45):
+        roles.patch_blueprint(r, f"Change number {i} with a fairly long title to fill the list up")
+    blocks = lambda c: [("open blueprints", roles._open_list(r, c))]     # noqa: E731
+    full = packs.build(r, "architect", extra=blocks(False)).render()
+    r.config["pack_budgets"]["call"] = packs.estimate_tokens(blocks(False)[0][1]) // 2
+    notes = []
+    path = roles.architect_pack(r, None, "t-architect", blocks, notes.append)
+    text = path.read_text(encoding="utf-8")
+    assert len(text) < len(full) and "more: BP-" in text and "(nav:" not in text
+    r.config["pack_budgets"]["call"] = 10
+    roles.architect_pack(r, None, "t-architect", blocks, notes.append)
+    assert notes and "over budget" in notes[-1]
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            fn()
+            print(f"ok {name}")

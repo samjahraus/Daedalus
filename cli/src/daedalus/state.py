@@ -1,0 +1,409 @@
+"""Blueprint state: the single writer of status (D-01) and events.jsonl (D-02)."""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .repo import Refused, Repo, has_list_items, read_doc, section, set_field
+
+STATUSES = ["draft", "approved", "in_progress", "implemented", "in_review",
+            "changes_requested", "accepted", "merged", "escalated", "abandoned"]
+OPEN = {"approved", "in_progress", "implemented", "in_review", "changes_requested", "accepted"}
+DONE_FOR_DEPS = {"accepted", "merged"}   # a blocker here lets dependents start (stacked branches)
+ACTORS = ["you", "architect", "worker", "reviewer", "gardener", "cli"]
+
+# target -> (allowed from, allowed actors)
+TRANSITIONS: dict[str, tuple[set[str], set[str]]] = {
+    "approved":          ({"draft", "escalated"}, {"you"}),
+    "in_progress":       ({"approved", "changes_requested", "escalated", "implemented", "accepted"},
+                          {"worker", "cli", "you"}),
+    "implemented":       ({"in_progress"}, {"worker", "cli"}),
+    "in_review":         ({"implemented"}, {"cli", "you"}),
+    "accepted":          ({"in_review"}, {"reviewer", "cli"}),
+    "changes_requested": ({"in_review"}, {"reviewer", "cli"}),
+    "merged":            ({"accepted"}, {"you"}),
+    "escalated":         (OPEN | {"draft"}, set(ACTORS)),
+    "draft":             ({"escalated"}, {"you"}),
+    "abandoned":         ({"draft", "escalated"}, {"you"}),
+}
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@dataclass
+class Blueprint:
+    dir: Path
+    meta: dict
+    text: str
+
+    @property
+    def id(self) -> str:
+        return str(self.meta.get("id"))
+
+    @property
+    def status(self) -> str:
+        return str(self.meta.get("status"))
+
+    @property
+    def recorded_status(self) -> str | None:
+        """The status the event log says it has: the last transition's target."""
+        for e in reversed(self.events()):
+            if e.get("type") == "transition" and e.get("to"):
+                return str(e["to"])
+        return None
+
+    @property
+    def hand_edited(self) -> bool:
+        """The file's status disagrees with the event log, so someone edited it outside the CLI (D-01). A
+        blueprint with no recorded transition can only be a draft: every later status is reached through one."""
+        return (self.recorded_status or "draft") != self.status
+
+    @property
+    def risk(self) -> str:
+        """The risk everything routes and gates on: the declared one, raised to high by a `visual` tag (a change
+        someone has to look at gets the strongest worker and the full set of checks)."""
+        return "high" if "visual" in self.tags else self.declared_risk
+
+    @property
+    def declared_risk(self) -> str:
+        return str(self.meta.get("risk", "low"))
+
+    @property
+    def tags(self) -> list[str]:
+        v = self.meta.get("tags") or []
+        return [str(x).strip().lower() for x in (v if isinstance(v, list) else [v])]
+
+    @property
+    def path(self) -> Path:
+        return self.dir / "blueprint.md"
+
+    def lst(self, key: str) -> list[str]:
+        v = self.meta.get(key) or []
+        return [str(x) for x in v] if isinstance(v, list) else [str(v)]
+
+    @property
+    def is_spike(self) -> bool:
+        return self.meta.get("kind") == "spike"
+
+    @property
+    def is_patch(self) -> bool:
+        """The patch lane: a tiny low-risk change from `/patch`, built without an architect spec."""
+        return self.meta.get("lane") == "patch" and "visual" not in self.tags
+
+    def events(self) -> list[dict]:
+        p = self.dir / "events.jsonl"
+        if not p.is_file():
+            return []
+        return [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
+
+    def log(self, event: dict) -> None:
+        with (self.dir / "events.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": now(), **event}, separators=(",", ":")) + "\n")
+
+    def attempt(self) -> list[dict]:
+        """Events since work last started, ignoring a verify bounce (implemented -> in_progress)."""
+        ev = self.events()
+        idx = 0
+        for i, e in enumerate(ev):
+            if e.get("type") == "transition" and e.get("to") == "in_progress" and e.get("from") != "implemented":
+                idx = i + 1
+        return ev[idx:]
+
+    def has_open_questions(self) -> bool:
+        return has_list_items(section(self.text, "Open questions"))
+
+    def latest_review(self) -> tuple[int, dict, Path] | None:
+        found = []
+        for p in self.dir.glob("review-*.md"):
+            m = re.fullmatch(r"review-(\d+)\.md", p.name)
+            if m:
+                found.append((int(m.group(1)), p))
+        if not found:
+            return None
+        n, p = max(found)
+        meta, _ = read_doc(p)
+        return n, meta, p
+
+    def reviews_done(self) -> int:
+        return sum(1 for e in self.events() if e.get("type") == "transition" and e.get("from") == "in_review")
+
+
+# ---------- lookup ----------
+
+def all_blueprints(repo: Repo) -> list[Blueprint]:
+    out = []
+    for p in sorted((repo.root / "work").glob("**/BP-*/blueprint.md")):
+        meta, text = read_doc(p)
+        out.append(Blueprint(p.parent, meta, text))
+    return out
+
+
+def get(repo: Repo, bp_id: str) -> Blueprint:
+    bp_id = bp_id.upper()
+    hits = [p for p in (repo.root / "work").glob("**/BP-*/blueprint.md")
+            if p.parent.name == bp_id or p.parent.name.startswith(bp_id + "-")]
+    if not hits:
+        raise Refused(f"{bp_id}: no blueprint folder under work/")
+    if len(hits) > 1:
+        raise Refused(f"{bp_id}: more than one folder matches")
+    meta, text = read_doc(hits[0])
+    return Blueprint(hits[0].parent, meta, text)
+
+
+def reload(bp: Blueprint) -> Blueprint:
+    meta, text = read_doc(bp.path)
+    return Blueprint(bp.dir, meta, text)
+
+
+# ---------- validation ----------
+
+def validate(bp: Blueprint) -> list[str]:
+    errs = []
+    for key in ("id", "title", "status", "risk", "branch"):
+        if bp.meta.get(key) in (None, ""):
+            errs.append(f"missing {key}")
+    if bp.status not in STATUSES:
+        errs.append(f"status '{bp.status}' is not a known status")
+    if bp.risk not in ("low", "med", "high"):
+        errs.append("risk must be low, med or high")
+    for key in ("blocked_by", "nav", "adrs", "verify", "intake"):
+        if key in bp.meta and bp.meta[key] is not None and not isinstance(bp.meta[key], list):
+            errs.append(f"{key} must be a list")
+    if not bp.is_spike and not bp.is_patch and not bp.lst("nav"):
+        errs.append("nav is empty: list every node this blueprint touches")
+    if not bp.is_spike:
+        for heading in ("Goal", "Approach", "Acceptance criteria"):
+            if not section(bp.text, heading):
+                errs.append(f"section '{heading}' is empty")
+    return errs
+
+
+def required_tiers(repo: Repo, bp: Blueprint, stage: str | None = None) -> list[str]:
+    """Gate tiers a blueprint needs. stage "review": the machine tiers, which must pass before review. stage
+    "merge": the human tiers, which you check after the reviewer accepts and before merge, so you never look at
+    code the review is about to send back. A `visual` blueprint also needs the project's `capture` tier when it
+    has one (scripted screenshots the reviewer looks at)."""
+    tiers = set(bp.lst("verify")) | set(repo.config["verify_gates"].get(bp.risk, []))
+    if "visual" in bp.tags:
+        try:
+            if "capture" in (repo.project_commands().get("verify") or {}):
+                tiers.add("capture")
+        except Refused:
+            pass
+    tiers -= {"fast"}
+    human = set(repo.config["human_tiers"])
+    if stage == "review":
+        tiers -= human
+    elif stage == "merge":
+        tiers &= human
+    return sorted(tiers)
+
+
+def pending_tiers(repo: Repo, bp: Blueprint, code: str | None = None, stage: str | None = None) -> list[str]:
+    """Required gate tiers not yet passed. With `code`, a pass recorded on other code counts as pending."""
+    last = {}
+    for e in bp.attempt():
+        if e.get("type") == "verify":
+            last[e.get("tier")] = e
+    pend = []
+    for t in required_tiers(repo, bp, stage):
+        e = last.get(t) or {}
+        stale = code is not None and e.get("commit") not in (None, code)
+        if e.get("result") != "pass" or stale:
+            pend.append(t)
+    return pend
+
+
+def check_preconditions(repo: Repo, bp: Blueprint, target: str) -> None:
+    if target == "approved":
+        errs = validate(bp)
+        if errs:
+            raise Refused("blueprint isn't valid: " + "; ".join(errs))
+        if bp.has_open_questions():
+            raise Refused("blueprint has open questions; answer them first")
+        for adr in bp.lst("adrs"):
+            hits = list((repo.root / "decisions").glob(f"{adr}*.md"))
+            if not hits:
+                raise Refused(f"cites {adr}, which doesn't exist in decisions/")
+            ameta, _ = read_doc(hits[0])
+            if ameta.get("status") != "locked":
+                raise Refused(f"cites {adr}, which is '{ameta.get('status')}', not locked")
+    elif target == "in_progress":
+        for dep in bp.lst("blocked_by"):
+            d = get(repo, dep)
+            if d.status not in DONE_FOR_DEPS:
+                raise Refused(f"blocked by {dep}, which is '{d.status}'")
+    elif target == "implemented":
+        for name in ("worklog.md", "nav-delta.yaml"):
+            if not (bp.dir / name).is_file():
+                raise Refused(f"{name} is missing from {bp.dir.name}/")
+        if not bp.is_spike:
+            delta = (bp.dir / "nav-delta.yaml").read_text(encoding="utf-8")
+            missing = [n for n in bp.lst("nav")
+                       if not re.search(rf"(?m)^\s*-?\s*id:\s*{re.escape(n)}\s*$", delta)]
+            if missing:
+                raise Refused(f"nav-delta.yaml has no entry for: {', '.join(missing)}")
+    elif target == "in_review":
+        attempt = bp.attempt()
+        last = {}
+        for e in attempt:
+            if e.get("type") == "verify":
+                last[e.get("tier")] = e
+        for tier in required_tiers(repo, bp, "review"):
+            if tier not in last:
+                raise Refused(f"verify '{tier}' hasn't run in this attempt")
+            if last[tier].get("result") != "pass":
+                raise Refused(f"latest verify '{tier}' failed")
+        commits = {t: last[t].get("commit") for t in required_tiers(repo, bp, "review")}
+        if len(set(commits.values()) - {None}) > 1:
+            raise Refused(f"required tiers passed on different code: {commits}. Rerun the stale ones.")
+    elif target == "merged":
+        pend = pending_tiers(repo, bp, None, "merge")
+        if pend:
+            raise Refused(f"your {' and '.join(pend)} check hasn't passed yet; do it before merging")
+    elif target in ("accepted", "changes_requested"):
+        rev = bp.latest_review()
+        if not rev:
+            raise Refused("no review-N.md in the blueprint folder")
+        n, rmeta, _ = rev
+        want = "accept" if target == "accepted" else "changes_requested"
+        if rmeta.get("verdict") != want:
+            raise Refused(f"review-{n}.md verdict is '{rmeta.get('verdict')}', not '{want}'")
+        if n != bp.reviews_done() + 1:
+            raise Refused(f"expected review-{bp.reviews_done() + 1}.md, latest is review-{n}.md")
+
+
+def transition(repo: Repo, bp_id: str, target: str, by: str, note: str | None = None) -> str:
+    bp = get(repo, bp_id)
+    if bp.hand_edited:
+        rec = bp.recorded_status or "draft"
+        raise Refused(f"{bp.id}'s status was edited by hand: the file says '{bp.status}', the event log says "
+                      f"'{rec}'. Put the file back to '{rec}', then change it with the CLI (approve, mark, ...)")
+    if target not in TRANSITIONS:
+        raise Refused(f"'{target}' isn't a status you can move to")
+    allowed_from, allowed_by = TRANSITIONS[target]
+    if bp.status not in allowed_from:
+        raise Refused(f"{bp.id} is '{bp.status}'; '{target}' needs one of: {', '.join(sorted(allowed_from))}")
+    if by not in allowed_by:
+        raise Refused(f"'{by}' can't move a blueprint to '{target}' (allowed: {', '.join(sorted(allowed_by))})")
+    check_preconditions(repo, bp, target)
+
+    if target == "changes_requested":
+        cycles = 1
+        for e in bp.events():
+            if e.get("type") != "transition":
+                continue
+            if e.get("to") == "escalated":
+                cycles = 1
+            elif e.get("to") == "changes_requested":
+                cycles += 1
+        if cycles >= repo.limit("max_review_cycles"):
+            note = f"review cycle cap ({repo.limit('max_review_cycles')}) hit" + (f"; {note}" if note else "")
+            target = "escalated"
+
+    previous = bp.status
+    set_field(bp.path, "status", target)
+    ev = {"type": "transition", "by": by, "from": previous, "to": target}
+    if note:
+        ev["note"] = note
+    bp.log(ev)
+    return target
+
+
+def record_verify(repo: Repo, bp_id: str, tier: str, result: str, commit: str, by: str,
+                  errors: int | None = None, warnings: int | None = None, log: str | None = None,
+                  summary: str | None = None, note: str | None = None,
+                  captures: list[str] | None = None) -> list[str]:
+    """Record a verify run. Returns follow-up messages (bounce, escalation). A human tier's `note` is what
+    the worker reads next attempt when it failed."""
+    bp = get(repo, bp_id)
+    human = tier in repo.config["human_tiers"]
+    if bp.status not in ("in_progress", "implemented") and not (human and bp.status == "accepted"):
+        raise Refused(f"verify runs while in_progress or implemented (a human tier also once accepted); "
+                      f"{bp.id} is '{bp.status}'")
+    ev = {"type": "verify", "by": by, "tier": tier, "result": result, "commit": commit}
+    if errors is not None:
+        ev["errors"] = errors
+    if warnings is not None:
+        ev["warnings"] = warnings
+    if log:
+        ev["log"] = log
+    if summary:
+        ev["summary_path"] = summary
+    if note:
+        ev["note"] = note
+    if captures:
+        ev["captures"] = captures
+    bp.log(ev)
+    msgs = []
+    if result == "fail":
+        fails = sum(1 for e in reload(bp).attempt() if e.get("type") == "verify" and e.get("result") == "fail")
+        cap = repo.limit("max_verify_retries")
+        msgs.append(f"failures this attempt: {fails}/{cap}")
+        if fails >= cap:
+            transition(repo, bp.id, "escalated", "cli", f"verify retry cap ({cap}) hit")
+            msgs.append("retry cap hit: escalated to you")
+        elif bp.status in ("implemented", "accepted"):
+            transition(repo, bp.id, "in_progress", "cli", f"verify {tier} failed")
+            msgs.append("back to in_progress for the worker")
+    return msgs
+
+
+# ---------- intake ----------
+
+def get_intake(repo: Repo, intake_id: str) -> Path:
+    hits = list((repo.root / "work").glob(f"{intake_id.upper()}*.md"))
+    if not hits:
+        raise Refused(f"{intake_id}: no intake file under work/")
+    return hits[0]
+
+
+def approve_intake(repo: Repo, intake_id: str) -> None:
+    path = get_intake(repo, intake_id)
+    meta, text = read_doc(path)
+    if meta.get("status") != "draft":
+        raise Refused(f"{intake_id} is '{meta.get('status')}', not draft")
+    if has_list_items(section(text, "Open questions")):
+        raise Refused(f"{intake_id} has open questions; answer them in the file first")
+    rows = [l for l in section(text, "Items").splitlines() if l.startswith("|") and not re.match(r"^\|\s*[-#]", l)]
+    if not [r for r in rows if re.search(r"\|\s*\d+\s*\|", r)]:
+        raise Refused(f"{intake_id} has no numbered items yet")
+    set_field(path, "status", "approved")
+
+
+# ---------- next step ----------
+
+def next_step(repo: Repo, bp: Blueprint, all_status: dict[str, str], code: str | None = None) -> tuple[str, str] | None:
+    """(who, command) for the next legal step on a blueprint, or None. `code` marks stale verify passes."""
+    st = bp.status
+    blockers = [b for b in bp.lst("blocked_by") if all_status.get(b) not in DONE_FOR_DEPS]
+    if st == "draft":
+        if bp.has_open_questions():
+            return "you", f"answer the open questions in {bp.dir.name}/blueprint.md"
+        return "you", f"/approve {bp.id}"
+    if st in ("approved", "changes_requested"):
+        if blockers:
+            return None
+        return "worker", f"/work {bp.id}"
+    if st == "in_progress":
+        return "worker", f"/work {bp.id}  (resume)"
+    if st == "implemented":
+        pend = pending_tiers(repo, bp, code, "review")
+        if pend:
+            return "cli", f"/verify {bp.id} {' '.join(pend)}"
+        return "reviewer", f"/review {bp.id}"
+    if st == "in_review":
+        return "reviewer", f"/review {bp.id}"
+    if st == "accepted":
+        human = pending_tiers(repo, bp, None, "merge")
+        if human:
+            return "you", f"/verify {bp.id} {' '.join(human)}"
+        return "you", f"/merge {bp.id}"
+    if st == "escalated":
+        return "you", f"/resume {bp.id}"
+    return None

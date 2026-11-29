@@ -1,0 +1,661 @@
+"""The dashboard and everything you open from it.
+
+`daedalus` shows the dashboard: every open blueprint with a plain status (Planned, In progress, Blocked, Needs
+your check, ...), what is running now, recent work, and plans. Type a blueprint id to open it: why it's where it
+is, a recommendation and a wizard of options (Enter takes the recommended one, a letter picks, or type your own).
+`/execute` runs everything planned (or one blueprint) and brings any question Claude or Codex asks back here.
+`/create` and `/plan` hand your words to the architect, which asks its follow-up questions here too.
+"""
+from __future__ import annotations
+
+import re
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+
+from . import live, loop, questions, roles, state, ui, verify
+from .repo import Repo, read_doc, section, set_field, strip_comments
+
+ID_RE = re.compile(r"^(BP|INTAKE)-\d+$", re.I)
+
+
+# ---------- plain statuses ----------
+
+def describe(repo: Repo, b: state.Blueprint, status_of: dict, running: str | None) -> dict:
+    """label, style, why (one line), group: needs | flight | ready | later | done."""
+    st = b.status
+    if b.hand_edited:
+        return _d("Status edited by hand", "bold red", f"file says {st}, log says {b.recorded_status or 'draft'}",
+                  "needs")
+    if running and running == b.id:
+        return _d("Working", "bold bright_cyan", _loop_phase(repo), "flight")
+    if st in ("approved", "in_progress", "changes_requested"):
+        s = roles.step_up_pending(repo, b)
+        if s:
+            return _d("Needs your call", "bold yellow", f"struggling ({s['why']}); step up to {s['to_label']}?",
+                      "needs")
+    if st == "draft":
+        n = len(questions.parse(b.text))
+        if n:
+            return _d("Needs answers", "yellow", f"{n} question{'s' if n != 1 else ''} from the architect", "needs")
+        errs = state.validate(b)
+        if errs:
+            return _d("Draft", "yellow", f"incomplete: {errs[0]}", "needs")
+        return _d("Draft", "yellow", "ready for your go-ahead", "needs")
+    if st == "approved":
+        waiting = [x for x in b.lst("blocked_by") if status_of.get(x) not in state.DONE_FOR_DEPS]
+        if waiting:
+            return _d("Waiting", "dim", f"on {', '.join(waiting)}", "later")
+        return _d("Planned", "cyan", "ready to execute", "ready")
+    if st == "in_progress":
+        last = _last_transition(b)
+        why = "unblocked, pending work" if last and last.get("from") == "escalated" else (
+            "back from verify, pending work" if last and last.get("from") == "implemented" else "pending work")
+        return _d("In progress", "bright_cyan", why, "ready")
+    if st == "changes_requested":
+        return _d("Changes requested", "yellow", "the reviewer asked for changes; pending work", "ready")
+    if st == "implemented":
+        pend = state.pending_tiers(repo, b, None, "review")
+        return _d("Built", "bright_blue", "verify pending" if pend else "review pending", "ready")
+    if st == "in_review":
+        return _d("In review", "magenta", "reviewer's turn", "ready")
+    if st == "escalated":
+        return _d("Blocked", "bold red", _block_reason(b), "needs")
+    if st == "accepted":
+        human = state.pending_tiers(repo, b, None, "merge")
+        if human:
+            return _d("Needs your check", "bold yellow", f"accepted by the reviewer; your {' and '.join(human)} "
+                      f"check, then merge", "needs")
+        return _d("Ready to merge", "bold green", "the reviewer accepted it", "needs")
+    if st == "merged":
+        return _d("Done", "dim green", "merged", "done")
+    return _d(st.replace("_", " ").capitalize(), "dim", "", "done")
+
+
+def _d(label, style, why, group):
+    return {"label": label, "style": style, "why": why, "group": group}
+
+
+def _last_transition(b: state.Blueprint) -> dict | None:
+    return next((e for e in reversed(b.events()) if e.get("type") == "transition"), None)
+
+
+def _block_reason(b: state.Blueprint) -> str:
+    log = b.dir / "worklog.md"
+    if log.is_file():
+        qs = questions.parse(log.read_text(encoding="utf-8"), "Blocked")
+        if qs:
+            return f"asks: {qs[0].text}"
+        prose = questions.blocked_text(log.read_text(encoding="utf-8"))
+        if prose:
+            return " ".join(prose.split())[:110]
+    t = next((e for e in reversed(b.events()) if e.get("type") == "transition" and e.get("to") == "escalated"), None)
+    return (t or {}).get("note") or "stopped and needs a decision"
+
+
+def _loop_phase(repo: Repo) -> str:
+    lp = live._read(repo.cache / "loop.json")
+    lv = live._read(repo.cache / "live.json")
+    bits = [lp.get("phase", "running")]
+    if lv and not lv.get("done") and live._alive(lv.get("pid")):
+        bits.append(ui.clock(time.time() - (lv.get("started") or time.time())))
+        if lv.get("tokens"):
+            bits.append(f"{ui.tok(lv['tokens'])} tok")
+        if lv.get("plan"):
+            bits.append(f"plan {lv['plan'][0]}/{lv['plan'][1]}")
+    return "  ".join(bits)
+
+
+def running_bp(repo: Repo) -> str | None:
+    lp = live._read(repo.cache / "loop.json")
+    if lp and not lp.get("done") and live._alive(lp.get("pid")):
+        return lp.get("bp")
+    return None
+
+
+# ---------- the dashboard ----------
+
+GROUP_ORDER = {"needs": 0, "flight": 1, "ready": 2, "later": 3, "done": 4}
+
+
+def _ago(ts: str) -> str:
+    try:
+        t = datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return ""
+    s = (datetime.now(timezone.utc) - t).total_seconds()
+    if s < 90:
+        return "just now"
+    if s < 3600:
+        return f"{int(s // 60)}m ago"
+    if s < 86400:
+        return f"{int(s // 3600)}h ago"
+    return f"{int(s // 86400)}d ago"
+
+
+RECENT_WORDS = {"implemented": "built", "accepted": "accepted by the reviewer", "merged": "merged",
+                "escalated": "blocked", "changes_requested": "sent back with changes", "approved": "approved",
+                "in_progress": None, "draft": "drafted", "in_review": None, "abandoned": "dropped"}
+
+
+def intake_title(text: str) -> str:
+    """The human's own words: the first line inside the Original message fence."""
+    m = re.search(r"(?s)## Original message.*?(`{3,})[^\n]*\n(.*?)\n\1", text)
+    first = next((l.strip() for l in (m.group(2) if m else "").splitlines() if l.strip()), "")
+    return first[:140]
+
+
+def recent(repo: Repo, n: int = 6) -> list[tuple[str, str, str]]:
+    items = []
+    for b in state.all_blueprints(repo):
+        for e in b.events():
+            if e.get("type") == "transition":
+                word = RECENT_WORDS.get(e.get("to"))
+                if e.get("to") == "in_progress" and e.get("from") == "escalated":
+                    word = "unblocked"
+                if word:
+                    items.append((e.get("ts", ""), b.id, word))
+            elif e.get("type") == "verify":
+                items.append((e.get("ts", ""), b.id, f"verify {e.get('tier')} {e.get('result')}"))
+    items.sort(key=lambda x: x[0], reverse=True)
+    return items[:n]
+
+
+def dashboard(repo: Repo, width: int | None = None):
+    from rich.console import Group
+    bps = state.all_blueprints(repo)
+    status_of = {b.id: b.status for b in bps}
+    run = running_bp(repo)
+    rows = []
+    for b in bps:
+        d = describe(repo, b, status_of, run)
+        if d["group"] == "done":
+            continue
+        rows.append((GROUP_ORDER[d["group"]], b, d))
+    rows.sort(key=lambda r: (r[0], r[1].id))
+    parts = [Text.assemble(("daedalus", "bold cyan"), ("  " + repo.top.name, "dim"))]
+    if run:
+        parts.append(Text.assemble(("Now  ", "dim"), (f"{run}  {_loop_phase(repo)}", "bold bright_cyan")))
+    intakes = [p for p in sorted((repo.root / "work").glob("INTAKE-*.md")) if read_doc(p)[0].get("status") != "closed"]
+    if rows or intakes:
+        # ids and statuses never shrink; the title and the why share what's left (Rich's ratio columns drop whole
+        # columns on a narrow console instead of shrinking them, so the widths are set here)
+        ids = [p.stem for p in intakes] + [b.id for _, b, _ in rows]
+        labels = ["Needs answers", "Ready to draft", "Breakdown"] if intakes else []
+        labels += [d["label"] for _, _, d in rows]
+        idw, lw = max(len(x) for x in ids), max(len(x) for x in labels)
+        room = max(20, (width or ui.console.width) - idw - lw - 6)
+        tw = min(46, max(12, room * 3 // 5))
+        ww = max(8, min(60, room - tw))
+        t = Table.grid(padding=(0, 2))
+        t.add_column(no_wrap=True, width=idw)
+        t.add_column(no_wrap=True, overflow="ellipsis", width=tw)
+        t.add_column(no_wrap=True, width=lw)
+        t.add_column(no_wrap=True, overflow="ellipsis", width=ww)
+        for p in intakes:
+            meta, text = read_doc(p)
+            n = len(questions.parse(text))
+            label = "Needs answers" if n else ("Ready to draft" if meta.get("status") == "approved" else "Breakdown")
+            title = intake_title(text) or p.stem
+            t.add_row(Text(p.stem, style="bold"), Text(title[:46]), Text(label, style="yellow"),
+                      Text(f"{n} questions" if n else "the architect's breakdown of your request", style="dim"))
+        for _, b, d in rows:
+            t.add_row(Text(b.id, style="bold"), Text(str(b.meta.get("title", ""))), Text(d["label"], style=d["style"]),
+                      Text(d["why"], style="dim"))
+        parts += [Text(""), t]
+    else:
+        parts += [Text(""), Text("Nothing in flight. What do you want to work on?", style="bold")]
+    plans = sorted((repo.root / "plans").glob("*.md"), key=lambda p: -p.stat().st_mtime) if (repo.root / "plans").is_dir() else []
+    if plans:
+        parts += [Text(""), Text("Plans", style="bold dim")]
+        for p in plans[:5]:
+            meta, text = read_doc(p)
+            title = meta.get("title") or next((l[2:].strip() for l in text.splitlines() if l.startswith("# ")), p.stem)
+            n = len(questions.parse(text))
+            parts.append(Text.assemble(("  " + p.stem, "bold"), ("  " + title, ""),
+                                       (f"  {n} open questions" if n else "", "yellow")))
+    rec = recent(repo)
+    if rec:
+        parts += [Text(""), Text("Recently", style="bold dim")]
+        for ts, bid, what in rec:
+            parts.append(Text.assemble((f"  {_ago(ts):>9}  ", "dim"), (bid, "bold"), (f"  {what}", "")))
+    hint = ("Type an id to open it  ·  /execute runs everything planned  ·  /create <idea>  ·  /patch <tiny fix>  ·  "
+            "/plan <idea>  ·  or just say what you want")
+    parts += [Text(""), Text(hint, style="dim")]
+    return Group(*parts)
+
+
+# ---------- the wizard ----------
+
+def wizard(title: str, options: list[tuple[str, str, bool]], ask, out, body: str = "",
+           custom: str | None = "or type your own answer") -> str:
+    """Returns the chosen key, or the human's own words. Enter takes the recommended option."""
+    lines = Text()
+    if body:
+        lines.append(body.strip() + "\n\n")
+    for key, label, rec in options:
+        lines.append(f"  {key}  ", style="bold cyan")
+        lines.append(label)
+        if rec:
+            lines.append("  (recommended)", style="green")
+        lines.append("\n")
+    rec_key = next((k for k, _, r in options if r), None)
+    hint = []
+    if rec_key:
+        hint.append(f"Enter = {rec_key}")
+    if options:
+        hint.append("a letter picks")
+    if custom:
+        hint.append(custom)
+    lines.append("\n" + "  ·  ".join(hint), style="dim")
+    ui.console.print(Panel(lines, title=Text(title, style="bold"), title_align="left", border_style="cyan",
+                           padding=(0, 1)))
+    keys = {k.upper() for k, _, _ in options}
+    while True:
+        raw = (ask("› ") or "").strip()
+        if not raw and rec_key:
+            return rec_key
+        if raw.upper() in keys:
+            return raw.upper()
+        if raw and custom and len(raw) > 1:
+            return raw
+        out("  pick a letter" + (", press Enter for the recommended one" if rec_key else "")
+            + (", or type your own answer" if custom else ""))
+
+
+def ask_questions(path: Path, heading: str, ask, out, record_in: Path | None = None) -> int:
+    """Walk every question in a section through the wizard. Answers go under Decisions in `record_in`
+    (default: the same file); the question leaves the section. Returns how many were answered."""
+    done = 0
+    while True:
+        qs = questions.parse(path.read_text(encoding="utf-8"), heading)
+        if not qs:
+            return done
+        q = qs[0]
+        opts = [(o.key, o.label, o.recommended) for o in q.options]
+        pick = wizard(f"Question {done + 1}" + (f" of {done + len(qs)}" if len(qs) > 1 else ""), opts, ask, out,
+                      body=q.text)
+        reply = next((f"{o.key}: {o.label}" for o in q.options if o.key == pick), pick)
+        if record_in and record_in != path:
+            questions.answer(record_in, questions.Question(q.number, q.text), reply)
+            text = path.read_text(encoding="utf-8")
+            path.write_text(text.replace(q.raw, "", 1), encoding="utf-8")
+        else:
+            questions.answer(path, q, reply, heading)
+        out(f"  noted: {reply}")
+        done += 1
+
+
+# ---------- opening things ----------
+
+def open_item(repo: Repo, ident: str, ask, out, during_execute: bool = False) -> str:
+    ident = ident.strip()
+    if ident.upper().startswith("INTAKE"):
+        return open_intake(repo, state.get_intake(repo, ident), ask, out)
+    plan = (repo.root / "plans" / f"{ident}.md")
+    if plan.is_file():
+        return open_plan(repo, plan, ask, out)
+    return open_blueprint(repo, state.get(repo, ident), ask, out, during_execute)
+
+
+def _header(repo: Repo, b: state.Blueprint, d: dict) -> None:
+    goal = " ".join(section(b.text, "Goal").split())
+    body = Text()
+    body.append(d["label"], style=d["style"])
+    if d["why"]:
+        body.append(f"  ·  {d['why']}", style="dim")
+    body.append("\n")
+    body.append_text(ui.stage_strip(b.status))
+    if goal:
+        body.append("\n\n" + goal[:500])
+    ui.console.print(Panel(body, title=Text(f"{b.id}  {b.meta.get('title', '')}", style="bold"),
+                           title_align="left", border_style=d["style"].split()[-1] if d["style"] else "white",
+                           padding=(0, 1)))
+
+
+def open_blueprint(repo: Repo, b: state.Blueprint, ask, out, during_execute: bool = False,
+                   asked_architect: bool = False) -> str:
+    status_of = {x.id: x.status for x in state.all_blueprints(repo)}
+    d = describe(repo, b, status_of, running_bp(repo))
+    _header(repo, b, d)
+    st = b.status
+    if b.hand_edited:
+        out(f"  Put the status line in {roles.rel(repo, b.path)} back to '{b.recorded_status or 'draft'}'; "
+            f"then open it again.")
+        return ""
+
+    if st == "draft":
+        n = ask_questions(b.path, "Open questions", ask, out)
+        b = state.reload(b)
+        errs = state.validate(b)
+        if errs:
+            pick = wizard("It isn't complete yet", [("A", "Ask the architect to finish it", True),
+                                                    ("B", "Drop it", False)], ask, out,
+                          body="; ".join(errs), custom="or say what to change")
+            if pick == "A":
+                roles.revise_headless(repo, b.path, "Complete the missing parts: " + "; ".join(errs), b, out)
+                return open_blueprint(repo, state.reload(b), ask, out)
+            if pick == "B":
+                return _drop(repo, b)
+            roles.revise_headless(repo, b.path, pick, b, out)
+            return open_blueprint(repo, state.reload(b), ask, out)
+        body = _summary(b, repo) + (f"\n\n{n} answer{'s' if n != 1 else ''} recorded under Decisions." if n else "")
+        pick = wizard("Go ahead?", [("A", "Approve and execute now", not during_execute),
+                                    ("B", "Approve, execute later", during_execute),
+                                    ("C", "Drop it", False)], ask, out, body=body, custom="or say what to change")
+        if pick in ("A", "B"):
+            state.transition(repo, b.id, "approved", "you")
+            if pick == "A" and not during_execute:
+                return execute(repo, b.id, ask, out)
+            return f"{b.id}: planned"
+        if pick == "C":
+            return _drop(repo, b)
+        roles.revise_headless(repo, b.path, pick, b, out)
+        return open_blueprint(repo, state.reload(b), ask, out, during_execute)
+
+    if st == "escalated":
+        log = b.dir / "worklog.md"
+        text = log.read_text(encoding="utf-8") if log.is_file() else ""
+        prose = questions.blocked_text(text)
+        if prose:
+            ui.console.print(Panel(Text(prose[:900]), title="what the worker said", title_align="left",
+                                   border_style="dim", padding=(0, 1)))
+        if questions.parse(text, "Blocked"):
+            ask_questions(log, "Blocked", ask, out, record_in=b.path)
+            questions.resolve_blocked(log)
+            state.transition(repo, b.id, "in_progress", "you", "unblocked: answered in Daedalus")
+            return f"{b.id}: unblocked, pending work"
+        if asked_architect:
+            out("  The architect didn't leave a question this time; pick what to do, or say it in your own words.")
+        options = [] if asked_architect else [("A", "Ask the architect for options", True)]
+        options += [("B", "Send it back to work as it is", asked_architect), ("C", "Drop it", False)]
+        pick = wizard("How do you want to unblock it?", options, ask, out, body=_block_reason(b),
+                      custom="or tell the worker what to do")
+        if pick == "A" and not asked_architect:
+            roles.blocked_options(repo, b, out)
+            return open_blueprint(repo, state.reload(b), ask, out, during_execute, asked_architect=True)
+        if pick == "B":
+            if log.is_file():
+                questions.resolve_blocked(log)
+            state.transition(repo, b.id, "in_progress", "you", "unblocked as is")
+            return f"{b.id}: unblocked, pending work"
+        if pick == "C":
+            return _drop(repo, b)
+        questions.answer(b.path, questions.Question(0, "Instruction after a block"), pick)
+        if log.is_file():
+            questions.resolve_blocked(log)
+        state.transition(repo, b.id, "in_progress", "you", "unblocked with an instruction")
+        return f"{b.id}: unblocked with your instruction, pending work"
+
+    if st == "accepted" and d["label"] == "Needs your check":
+        tier = state.pending_tiers(repo, b, None, "merge")[0]
+        body = verify.checklist(repo, tier)
+        caps = latest_captures(b)
+        if caps:
+            body += "\n\nCaptures from the capture tier (the reviewer has seen them):\n" + "\n".join(f"  {c}" for c in caps)
+        acs = [l.strip() for l in section(b.text, "Acceptance criteria").splitlines() if "(visual)" in l]
+        if acs:
+            body += "\n\nThis blueprint's own:\n" + "\n".join(acs)
+        pick = wizard(f"Your {tier} check", [("A", "Looks right", False), ("B", "Something's wrong", False),
+                                             ("C", "Not checked yet", False)], ask, out, body=body,
+                      custom="or describe what's wrong")
+        if pick == "C":
+            return f"{b.id}: still waiting for your {tier} check"
+        code = repo.code_id()
+        if pick == "A":
+            state.record_verify(repo, b.id, tier, "pass", code, "you")
+            if during_execute:
+                return f"{b.id}: {tier} passed"
+            return open_blueprint(repo, state.reload(b), ask, out)       # straight on to the merge question
+        note = pick if pick != "B" else (ask("  What's wrong? › ") or "").strip()
+        msgs = state.record_verify(repo, b.id, tier, "fail", code, "you", note=note or None)
+        return f"{b.id}: {tier} failed; " + ("; ".join(msgs) or "sent back to the worker")
+
+    if st == "accepted":
+        rev = b.latest_review()
+        body = ""
+        if rev:
+            body = " ".join(section(strip_comments(rev[2].read_text(encoding="utf-8")), "Summary").split())[:600]
+        pick = wizard("Merge it?", [("A", "Merge", True), ("B", "Not yet", False)], ask, out, body=body, custom=None)
+        if pick == "A":
+            return roles.merge(repo, b.id, out)
+        return ""
+
+    if d["label"] == "Needs your call":
+        s = roles.step_up_pending(repo, b)
+        pack = f"about {ui.tok(s['pack'])} tokens" if s.get("pack") else "about one context pack"
+        body = (f"{b.id} has struggled on {s['from_label']}: {s['why']}.\n\n"
+                f"Stepping up means the next run uses {s['to_label']}. A different model can't reuse the cache, so "
+                f"that run's first turn costs {pack} at full price; after that it caches as usual. Trying again on "
+                f"{s['from_label']} keeps the cache only if it runs soon, and may fail the same way.")
+        pick = wizard("Step up the model?", [("A", f"Step up to {s['to_label']}", True),
+                                             ("B", f"Try again on {s['from_label']}", False),
+                                             ("C", "Stop here for now", False)], ask, out, body=body,
+                      custom="or tell the worker what to do differently (stays on the same model)")
+        if pick == "C":
+            return f"{b.id}: left as it is"
+        if pick == "A":
+            roles.decide_step_up(repo, b, "up")
+            msg = f"{b.id}: next run on {s['to_label']}"
+        elif pick == "B":
+            roles.decide_step_up(repo, b, "stay")
+            msg = f"{b.id}: trying again on {s['from_label']}"
+        else:
+            questions.answer(b.path, questions.Question(0, "Instruction after struggling"), pick)
+            roles.decide_step_up(repo, b, "stay", note=pick)
+            msg = f"{b.id}: trying again on {s['from_label']} with your instruction"
+        if during_execute:
+            return msg
+        out(msg)
+        return execute(repo, b.id, ask, out)
+
+    if st == "approved" and d["label"] == "Waiting":
+        out(f"  {b.id} starts once {d['why'][3:]} is accepted or merged.")
+        return ""
+
+    if st in ("approved", "in_progress", "changes_requested", "implemented", "in_review"):
+        if during_execute:
+            return ""
+        pick = wizard("Execute it?", [("A", "Execute now", True), ("B", "Not now", False)], ask, out,
+                      body=_summary(b, repo), custom="or say what to change first")
+        if pick == "A":
+            return execute(repo, b.id, ask, out)
+        if pick == "B":
+            return ""
+        roles.revise_headless(repo, b.path, pick, b, out)
+        return open_blueprint(repo, state.reload(b), ask, out)
+    return ""
+
+
+def latest_captures(b: state.Blueprint) -> list[str]:
+    for e in reversed(b.events()):
+        if e.get("type") == "verify" and e.get("tier") == "capture" and e.get("captures"):
+            return list(e["captures"])
+    return []
+
+
+def _summary(b: state.Blueprint, repo: Repo | None = None) -> str:
+    acs = [l.strip()[6:].strip() for l in section(b.text, "Acceptance criteria").splitlines()
+           if l.strip().startswith("- [")]
+    risk = b.risk + (" (visual)" if "visual" in b.tags else "") + (" (patch lane)" if b.is_patch else "")
+    lines = [f"risk {risk}  ·  touches {', '.join(b.lst('nav')) or '-'}  ·  checks {', '.join(b.lst('verify')) or '-'}"]
+    if repo:
+        lines.append("runs on: " + roles.route_summary(repo, b))
+    if acs:
+        lines.append("Done when:")
+        lines += [f"  • {a[:120]}" for a in acs[:6]]
+        if len(acs) > 6:
+            lines.append(f"  • ... {len(acs) - 6} more")
+    return "\n".join(lines)
+
+
+def _drop(repo: Repo, b: state.Blueprint) -> str:
+    if b.status not in ("draft", "escalated"):
+        state.transition(repo, b.id, "escalated", "you", "dropping")
+    state.transition(repo, b.id, "abandoned", "you", "dropped from the dashboard")
+    return f"{b.id}: dropped"
+
+
+# ---------- intakes and plans ----------
+
+def open_intake(repo: Repo, path: Path, ask, out) -> str:
+    meta, text = read_doc(path)
+    rows = [l for l in section(text, "Proposed breakdown").splitlines() if l.startswith("|") and "---" not in l][1:]
+    body = Text()
+    said = intake_title(text)
+    if said:
+        body.append(f"“{said}”\n\n", style="italic")
+    body.append("The architect proposes:\n")
+    for r in rows[:8]:
+        cells = [c.strip() for c in r.strip("|").split("|")]
+        if len(cells) >= 3 and any(cells):
+            body.append(f"  • {cells[0]} {cells[2]}" + (f"  (risk {cells[4]})" if len(cells) > 4 and cells[4] else "")
+                        + "\n")
+    ui.console.print(Panel(body, title=Text(f"{path.stem}  your request", style="bold"), title_align="left",
+                           border_style="yellow", padding=(0, 1)))
+    ask_questions(path, "Open questions", ask, out)
+    pick = wizard("Draft these blueprints?", [("A", "Yes, draft them", True), ("B", "Drop the request", False)],
+                  ask, out, custom="or say what to change in the breakdown")
+    if pick == "B":
+        set_field(path, "status", "closed")
+        return f"{path.stem}: dropped"
+    if pick != "A":
+        roles.revise_headless(repo, path, pick, None, out)
+        return open_intake(repo, path, ask, out)
+    if read_doc(path)[0].get("status") != "approved":
+        state.approve_intake(repo, path.stem)
+    new = roles.draft_headless(repo, path.stem, out)
+    if not new:
+        return f"{path.stem}: the architect didn't draft anything; open it again or say what to change"
+    return review_drafts(repo, new, ask, out)
+
+
+def review_drafts(repo: Repo, new: list, ask, out) -> str:
+    """Freshly drafted blueprints: their questions, then approve and execute in one go."""
+    for b in new:
+        ask_questions(b.path, "Open questions", ask, out)
+    ready = [state.reload(b) for b in new if not state.validate(state.reload(b))]
+    names = ", ".join(f"{b.id} {b.meta.get('title', '')}" for b in new)
+    if len(new) == 1:
+        names += "\n\n" + _summary(state.reload(new[0]), repo)
+    pick = wizard(f"{len(new)} blueprint{'s' if len(new) != 1 else ''} drafted",
+                  [("A", "Approve all and execute now", True), ("B", "Approve all, execute later", False),
+                   ("C", "Leave them as drafts to look at", False)], ask, out, body=names, custom=None)
+    if pick == "C":
+        return f"{len(new)} drafts on the dashboard"
+    for b in ready:
+        state.transition(repo, b.id, "approved", "you")
+    skipped = [b.id for b in new if b not in ready and b.id not in {r.id for r in ready}]
+    msg = f"approved {', '.join(b.id for b in ready) or 'none'}" + (f"; still drafts: {', '.join(skipped)}" if skipped else "")
+    if pick == "A" and ready:
+        out(msg)
+        return execute(repo, None, ask, out, only=[b.id for b in ready])
+    return msg
+
+
+def open_plan(repo: Repo, path: Path, ask, out) -> str:
+    meta, text = read_doc(path)
+    body = "\n".join(l for l in strip_comments(text).splitlines()[:28])
+    ui.console.print(Panel(Text(body), title=Text(f"plan  {path.stem}", style="bold"), title_align="left",
+                           border_style="cyan", padding=(0, 1)))
+    ask_questions(path, "Open questions", ask, out)
+    pick = wizard("What next?", [("A", "Turn it into blueprints", False), ("B", "Keep it as a plan for now", True)],
+                  ask, out, custom="or say what to change in it")
+    if pick == "A":
+        title = meta.get("title") or path.stem
+        return create(repo, f"Build the plan in .daedalus/plans/{path.name} ({title}). Break it into blueprints.",
+                      ask, out)
+    if pick == "B":
+        return f"plan {path.stem} saved"
+    roles.revise_headless(repo, path, pick, None, out)
+    return open_plan(repo, path, ask, out)
+
+
+# ---------- the verbs ----------
+
+def create(repo: Repo, message: str, ask, out) -> str:
+    out("  the architect is reading the repo and your request...")
+    path, drafted = roles.intake_headless(repo, message, out)
+    if drafted:   # a simple request came back already drafted: no second architect call
+        out(f"  one blueprint, nothing to ask: {drafted.id} is drafted already")
+        return review_drafts(repo, [drafted], ask, out)
+    return open_intake(repo, path, ask, out)
+
+
+def patch(repo: Repo, message: str, ask, out) -> str:
+    """`/patch`: a tiny low-risk change straight to the worker, no architect call; a cheaper reviewer checks it."""
+    b = roles.patch_blueprint(repo, message)
+    pick = wizard(f"Patch {b.id} ready", [("A", "Execute now", True), ("B", "Later", False)], ask, out,
+                  body=_summary(b, repo) + f"\n\nNo architect call. If it turns out to need more than "
+                       f"{roles.patch_max_files(repo)} files or a design decision, it comes back to you to /create.",
+                  custom=None)
+    if pick == "A":
+        return execute(repo, b.id, ask, out)
+    return f"{b.id}: planned (patch)"
+
+
+def plan(repo: Repo, message: str, ask, out) -> str:
+    out("  the architect is working on the plan...")
+    changed = roles.plan_headless(repo, message, out)
+    if not changed:
+        return "the architect didn't change any plan; say more about what you want"
+    msg = ""
+    for p in changed:
+        msg = open_plan(repo, p, ask, out)
+    return msg
+
+
+def runnable(repo: Repo, b: state.Blueprint, status_of: dict) -> bool:
+    if b.hand_edited or b.status not in ("approved", "in_progress", "changes_requested", "implemented", "in_review"):
+        return False
+    if roles.step_up_pending(repo, b):
+        return False
+    if b.status == "approved" and any(status_of.get(x) not in state.DONE_FOR_DEPS for x in b.lst("blocked_by")):
+        return False
+    return True
+
+
+def execute(repo: Repo, bp_id: str | None, ask, out, only: list[str] | None = None) -> str:
+    """Run one blueprint, or everything runnable, until each needs you; ask its questions right here."""
+    import sys
+    interactive = sys.stdin.isatty()
+    done = []
+    for _ in range(20):
+        bps = state.all_blueprints(repo)
+        status_of = {b.id: b.status for b in bps}
+        if bp_id:
+            todo = [b for b in bps if b.id == state.get(repo, bp_id).id and runnable(repo, b, status_of)]
+        else:
+            todo = [b for b in bps if runnable(repo, b, status_of) and (only is None or b.id in only)
+                    and b.id not in done]
+        if not todo:
+            break
+        b = todo[0]
+        ui.console.print(Text(f"\n▶ {b.id}  {b.meta.get('title', '')}", style="bold cyan"))
+        result = loop.run(repo, b.id, out)
+        out(result)
+        if result.startswith("NEEDS YOU") and interactive:
+            msg = open_blueprint(repo, state.get(repo, b.id), ask, out, during_execute=True)
+            if msg:
+                out(msg)
+            nb = state.get(repo, b.id)
+            if runnable(repo, nb, {x.id: x.status for x in state.all_blueprints(repo)}):
+                continue
+        done.append(b.id)
+        if bp_id:
+            break
+    if not done and not bp_id:
+        return "nothing planned to execute"
+    return "back to the dashboard"
+
+
+def looks_like_id(repo: Repo, text: str) -> bool:
+    t = text.strip()
+    return bool(ID_RE.match(t)) or (repo.root / "plans" / f"{t}.md").is_file()
+
+
