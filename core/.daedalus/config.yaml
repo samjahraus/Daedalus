@@ -43,6 +43,8 @@ routing:
     high: { model: opus, effort: medium }
   architect:
     housekeeping: { model: sonnet, effort: low }   # applying a choice you made, filling gaps in a doc
+    # dispatch: { model: sonnet, effort: low }     # reading plain words at the dashboard (unset: the architect's
+    #                                              # model at low effort); a faster model answers quicker
 
 limits:
   max_review_cycles: 3

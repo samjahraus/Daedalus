@@ -879,7 +879,10 @@ recommend, and a choice of options. Enter takes the recommended one.
   /create <idea>     the architect breaks it into blueprints and asks what it needs to know
   /patch <tiny fix>  straight to the worker, no architect call, cheaper review (small, low-risk changes only)
   /plan <idea>       start or change a plan document ("add to the rewrite plan that ...")
-  anything else      in plain words, the same as /create
+  plain words        the architect reads them against the board, answers questions, and says what to do:
+                     "approve BP-001, show me BP-003 & 004" opens each with its choices (approving stays yours),
+                     "what's next?" walks through what waits on you, new work goes to /create. Slash commands
+                     and a bare id (BP-003) skip the architect.
   /btw [BP] <words>  a quick chat: the architect about the project, or the reviewer about a blueprint's review;
                      follow up as long as you like, Enter ends it; a suggestion it makes becomes a choice
   /merge <BP>        commit only that blueprint's files (asks before pushing)  ·  /push  ·  /cleanup
@@ -912,12 +915,13 @@ def shell(repo: Repo) -> int:
         if not line:
             draw()
             continue
+        slash = line.startswith("/")
         bare = line.lstrip("/")
         verb, _, rest = bare.partition(" ")
         verb = verb.lower()
-        if verb in ("quit", "exit", "q"):
+        if verb in ("quit", "exit", "q") and (slash or not rest.strip()):
             return 0
-        if verb in ("help", "?"):
+        if verb in ("help", "?") and (slash or not rest.strip()):
             print(SHELL_HELP)
             continue
         if verb == "commands":
@@ -927,20 +931,21 @@ def shell(repo: Repo) -> int:
         try:
             if dash.looks_like_id(repo, bare):
                 msg = dash.open_item(repo, bare, safe, print)
-            elif verb in ("execute", "exec", "go"):
+            elif slash and verb in ("execute", "exec", "go"):
                 msg = dash.execute(repo, rest.strip() or None, safe, print)
-            elif verb == "create" and rest.strip():
+            elif slash and verb == "create" and rest.strip():
                 msg = dash.create(repo, rest.strip(), safe, print)
-            elif verb == "plan" and rest.strip():
+            elif slash and verb == "plan" and rest.strip():
                 msg = dash.plan(repo, rest.strip(), safe, print)
-            elif verb == "patch" and rest.strip():
+            elif slash and verb == "patch" and rest.strip():
                 msg = dash.patch(repo, rest.strip(), safe, print)
-            elif verb == "btw" and rest.strip():
+            elif slash and verb == "btw" and rest.strip():
                 msg = dash.btw(repo, rest.strip(), safe, print)
-            elif line.startswith("/") or verb in COMMANDS:
+            elif slash or (verb in COMMANDS and not rest.strip()):
                 run(ctx, shlex.split(bare, posix=True), ask=safe)
             else:
-                msg = dash.create(repo, line, safe, print)
+                # plain words: the architect reads them against the board and says what to do
+                msg = dash.plain(repo, line, safe, print, lambda argv: run(ctx, argv, ask=safe))
         except Refused as e:
             print(f"refused: {e}")
         except ValueError as e:
@@ -949,9 +954,10 @@ def shell(repo: Repo) -> int:
             pass   # argparse already printed usage
         except KeyboardInterrupt:
             print("\ninterrupted")
-        if msg:
-            ui.console.print(Text(f"\n{msg}", style="bold"))
         draw()
+        if msg:   # last, right above the prompt: the newest thing is always at the bottom
+            ui.console.print(Text(f"\n{msg}", style="bold"))
+        sys.stdout.flush()
 
 
 def answer_or_refuse(ask):
@@ -1015,6 +1021,18 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if not argv:
         return shell(repo)
+    if not argv[0].startswith("-") and argv[0] not in build_parser()._subparsers._group_actions[0].choices:
+        # `daedalus approve BP-001 and show me BP-003` from PowerShell: plain words, then the dashboard
+        from . import dash
+        try:
+            safe = answer_or_refuse(input)
+            msg = dash.plain(repo, " ".join(argv), safe, print,
+                             lambda av: run(Ctx(repo, sys.stdin.isatty()), av, ask=safe))
+            if msg:
+                print(msg)
+        except Refused as e:
+            print(f"refused: {e}", file=sys.stderr)
+        return shell(repo) if sys.stdin.isatty() else 0
     try:
         run(Ctx(repo, sys.stdin.isatty()), argv, ask=answer_or_refuse(input))
     except Refused as e:

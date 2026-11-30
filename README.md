@@ -62,8 +62,12 @@ Review `project.md` and set `confirmed: true`, run `daedalus doctor`, then `daed
 `daedalus` opens a dashboard of every open blueprint with a plain status (Planned, In progress, Needs your
 check, Ready to merge ...). From there:
 
-- **Say what you want** in plain words, or `/create <idea>`: the architect proposes blueprints and asks its
-  questions as a choice of options. **Enter takes the recommended one**, a letter picks another, or type your own.
+- **Say what you want** in plain words. The architect reads it with the board in front of it (a small,
+  read-only call), answers if it's a question, and tells Daedalus what to do: "approve BP-001, show me BP-003
+  & 004" opens each with its choices, "what's next?" walks you through what's waiting on you, and new work
+  becomes a `/create`. Slash commands and a bare id skip that call.
+- **`/create <idea>`**: the architect proposes blueprints and asks its questions as a choice of options.
+  **Enter takes the recommended one**, a letter picks another, or type your own.
 - **`/execute`** runs everything planned, in dependency order, and brings back anything that needs you.
 - **`/patch <tiny fix>`** goes straight to the worker for small, low-risk changes, with no architect call.
 - **`/plan <idea>`** writes or edits a plan document.

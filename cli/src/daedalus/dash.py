@@ -792,3 +792,103 @@ def _act_on_suggestion(repo: Repo, label: str, bp, ask, out) -> str:
         roles.revise_headless(repo, target.path, what, target, out)
         return f"{target.id}: changed as suggested; open it to check"
     return ""
+
+
+# ---------- plain words: the architect reads them and says what to do; Daedalus does it ----------
+
+_DISPATCH: dict[str, str] = {}     # repo -> the dispatch session, so "and the other one" follows on
+
+
+def board_text(repo: Repo) -> str:
+    """The board as plain lines for the architect: what the dashboard shows, plus what's waiting on the human."""
+    bps = state.all_blueprints(repo)
+    status_of = {b.id: b.status for b in bps}
+    run = running_bp(repo)
+    lines = []
+    for p in sorted((repo.root / "work").glob("INTAKE-*.md")):
+        meta, text = read_doc(p)
+        if meta.get("status") == "closed":
+            continue
+        n = len(questions.parse(text))
+        lines.append(f"- {p.stem} (intake, {meta.get('status')}): \"{intake_title(text) or p.stem}\""
+                     + (f"; {n} open questions" if n else ""))
+    for b in bps:
+        d = describe(repo, b, status_of, run)
+        if d["group"] == "done":
+            continue
+        lines.append(f"- {b.id} [{b.status}] {b.meta.get('title')}: {d['label']}, {d['why']}"
+                     + (f" (risk {b.risk})" if b.risk else "") + (" (visual)" if "visual" in b.tags else ""))
+    plans = sorted((repo.root / "plans").glob("*.md")) if (repo.root / "plans").is_dir() else []
+    lines += [f"- plan {p.stem}" for p in plans]
+    done = [b.id for b in bps if b.status in ("merged", "abandoned")]
+    if done:
+        lines.append(f"- done: {', '.join(done[-12:])}")
+    wait = waiting_on_you(repo)
+    lines.append(f"\nWaiting on the human: {', '.join(wait) if wait else 'nothing'}")
+    return "\n".join(lines) or "(nothing open)"
+
+
+def waiting_on_you(repo: Repo) -> list[str]:
+    """Ids that need the human, in dashboard order: intakes with questions or ready to draft, then blueprints."""
+    out = []
+    for p in sorted((repo.root / "work").glob("INTAKE-*.md")):
+        meta, text = read_doc(p)
+        if meta.get("status") != "closed" and (questions.parse(text) or meta.get("status") in ("draft", "approved")):
+            out.append("-".join(p.stem.split("-")[:2]))
+    bps = state.all_blueprints(repo)
+    status_of = {b.id: b.status for b in bps}
+    run = running_bp(repo)
+    out += [b.id for b in bps if describe(repo, b, status_of, run)["group"] == "needs"]
+    return out
+
+
+def _known(repo: Repo, ident: str) -> bool:
+    if not ident:
+        return False
+    if any(b.id == ident for b in state.all_blueprints(repo)):
+        return True
+    work = repo.root / "work"
+    return any(work.glob(f"{ident}*.md")) or (repo.root / "plans" / f"{ident.lower()}.md").is_file() \
+        or (repo.root / "plans" / f"{ident}.md").is_file()
+
+
+def plain(repo: Repo, text: str, ask, out, command=None) -> str:
+    """Plain words: the architect reads them with the board in front of it, replies (the answer, when it's a
+    question), and names the actions. Daedalus then does them here, so every gate still comes up as its usual
+    choice. `command(argv)` runs a CLI command (push, cleanup)."""
+    key = str(repo.top)
+    with ui.console.status("[dim]architect is reading that…[/dim]"):
+        r = roles.dispatch(repo, text, board_text(repo), _DISPATCH.get(key), lambda *a: None)
+    if r["session"]:
+        _DISPATCH[key] = r["session"]
+    if r["reply"]:
+        ui.console.print(Text(r["reply"]))
+    msgs = []
+    for a in r["actions"]:
+        do, ident, arg = a["do"], a["id"], a["text"]
+        if do in ("open", "execute", "ask_reviewer") and ident and not _known(repo, ident):
+            msgs.append(f"(skipped {do} {ident}: no such item)")
+            continue
+        if do == "open":
+            msgs.append(open_item(repo, ident, ask, out))
+        elif do == "next":
+            ids = waiting_on_you(repo)
+            if not ids:
+                msgs.append("Nothing is waiting on you.")
+            for i in ids:
+                msgs.append(open_item(repo, i, ask, out))
+        elif do == "execute":
+            msgs.append(execute(repo, ident or None, ask, out))
+        elif do == "create" and arg:
+            msgs.append(create(repo, arg, ask, out))
+        elif do == "patch" and arg:
+            msgs.append(patch(repo, arg, ask, out))
+        elif do == "plan" and arg:
+            msgs.append(plan(repo, arg, ask, out))
+        elif do == "ask_reviewer" and ident:
+            msgs.append(btw(repo, f"{ident} {arg or 'What should I know about this one?'}", ask, out))
+        elif do in ("push", "cleanup") and command:
+            command([do])
+        elif do == "status":
+            pass                       # the shell redraws the dashboard after every command
+    return "\n".join(m for m in msgs if m)

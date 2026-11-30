@@ -1036,6 +1036,8 @@ def scaffold_breakdown(repo: Repo, intake: Path) -> list[state.Blueprint]:
     col = {name: i for i, name in enumerate(header)}
     made, epic_id = [], None
     letters: dict[str, str] = {}          # "(A, to draft)" in the ID column -> the id it got
+    existing = {b.id for b in state.all_blueprints(repo)}
+    existing |= {"-".join(p.name.split("-")[:2]) for p in (repo.root / "work").glob("EP-*") if p.is_dir()}
     for row in rows[2:]:
         cells = [c.strip() for c in row.strip().strip("|").split("|")]
         get = lambda k: cells[col[k]] if k in col and col[k] < len(cells) else ""    # noqa: E731
@@ -1048,6 +1050,12 @@ def scaffold_breakdown(repo: Repo, intake: Path) -> list[state.Blueprint]:
         first = (re.findall(r"[a-z]+", cell) or [""])[0]
         risk = first if first in ("low", "med", "high") else ("med" if first == "medium" else None)
         guessed = get("id").strip("`* ")
+        named = re.findall(r"\b(?:BP|SP|EP)-\d+\b", guessed)
+        if named and named[0] in existing:
+            # the row is about work that already exists (a status, an approval): never a second copy of it
+            if kind == "epic":
+                epic_id = named[0]
+            continue
         deps = get("blocked by")
         dep_ids = [i for i in dict.fromkeys(re.findall(r"\b(?:BP|SP)-\d+\b", deps)
                                             + [letters[x] for x in re.findall(r"\b([A-Z])\b", deps) if x in letters])]
@@ -1108,7 +1116,8 @@ def draft_headless(repo: Repo, intake_id: str, out=print) -> list[state.Blueprin
     path = state.get_intake(repo, intake_id)
     made = scaffold_breakdown(repo, path)
     if not made:
-        raise Refused(f"{path.stem}'s Proposed breakdown has no blueprint rows to draft")
+        raise Refused(f"{path.stem} has nothing new to draft: its breakdown only names blueprints that already "
+                      f"exist (open those by id instead), or has no blueprint rows")
     listing = "\n".join(f"- {b.id}: {roles_rel(repo, b.path)} ({b.meta.get('title')})"
                         + (f"\n  scope from the breakdown: {SCOPES[b.id]}" if b.id in SCOPES else "") for b in made)
     _architect(repo, f"The blueprints in the approved breakdown of {rel(repo, path)} have been created for you, with "
@@ -1259,6 +1268,78 @@ def apply_nav_delta(repo: Repo, bp: state.Blueprint) -> str:
         rpath.write_text(t, encoding="utf-8")
         done.append(f"route {route['task_type']}")
     return ", ".join(done)
+
+
+# ---------- plain words: the architect reads what the human asks and says what Daedalus should do ----------
+
+DISPATCH_STEPS = 8
+DISPATCH_ACTIONS = """- open <id>: show a blueprint, intake or plan with its choices. Use it for anything the human wants to do to
+  existing work: approve, answer its questions, look at it, check it, merge it, requeue or drop it. The human
+  makes the choice there; you never approve, merge or change anything yourself.
+- next: open everything that's waiting on the human, one after another ("what's next", "go through the drafts").
+- execute <id or empty>: run one blueprint, or everything planned.
+- create <request>: new work for the architect to break into blueprints. Write the request as one clear
+  paragraph in the human's terms. Never for work that already has a blueprint on the board: open that instead.
+- patch <request>: a tiny low-risk change, straight to the worker.
+- plan <request>: start or change a plan document.
+- ask_reviewer <id> <question>: the human asks why the reviewer of an accepted or reviewed blueprint did something.
+- push / cleanup: git push the merged work, or list leftover branches and work folders.
+- status: just show the dashboard."""
+
+
+def dispatch(repo: Repo, message: str, board: str, session: str | None = None, out=print) -> dict:
+    """Plain words from the shell. The architect reads them with the board in front of it and answers: a short
+    reply (the answer itself when it's a question) and the actions Daedalus should take, in order. Read-only,
+    a small step cap, `routing.architect.dispatch` (low effort on the architect's model when unset). Follow-ups
+    resume the same session with the fresh board. Returns {"reply", "actions": [{"do", "id", "text"}], "session"}."""
+    cfg = architect_cfg(repo, None, "dispatch")
+    if cfg.get("_tier") != "dispatch":
+        cfg["effort"] = "low"
+    cfg["tools"] = cfg["allowed_tools"] = CHAT_TOOLS
+    cfg["max_steps"] = DISPATCH_STEPS
+    rules = (f"Answer with a short reply to the human (one to four sentences: the answer itself if they asked a "
+             f"question, otherwise what you're about to do), then one fenced ```json block, the last thing in your "
+             f"message, shaped {{\"actions\": [{{\"do\": \"open\", \"id\": \"BP-001\", \"text\": \"\"}}]}}. "
+             f"Actions, in the order the human wants them:\n{DISPATCH_ACTIONS}\n\nUse ids exactly as the board "
+             f"shows them; a bare number after an id means the same prefix (\"BP-003 & 004\" is BP-003 and BP-004). "
+             f"An empty list is right when the reply is all they need. If you can't tell what they mean, ask in the "
+             f"reply and send no actions. Read a file only when the board doesn't answer it, and never edit one.")
+    if session:
+        cfg["_resume"] = session
+        cfg["_resume_prompt"] = (f"The board now:\n\n{board}\n\nThe human says: \"{message.strip()}\"\n\n"
+                                 f"Same rules: a short reply, then the ```json actions block.")
+    pack = packs.Pack("architect")
+    pack.add(2, "project.md", (repo.root / "project.md").read_text(encoding="utf-8")
+             if (repo.root / "project.md").is_file() else "(none)")
+    pack.add(5, "the board (everything open, as the dashboard shows it)", board)
+    pack_path = packs.write(repo, pack, "repo-dispatch", True)
+    prompt = (f"You are the Daedalus architect at the dashboard. The human typed something in plain words; work "
+              f"out what they want and tell Daedalus what to do. Read the context pack at {rel(repo, pack_path)} "
+              f"in full. The human says: \"{message.strip()}\"\n\n{rules}")
+    res = _call(repo, "architect", cfg, prompt, pack_path, False, None, False, out)
+    text = (res.last_message if res else "") or ""
+    reply, actions = parse_dispatch(text)
+    return {"reply": reply, "actions": actions, "session": res.run.session if res and res.run else None}
+
+
+def parse_dispatch(text: str) -> tuple[str, list[dict]]:
+    """The reply and the actions from a dispatch answer. A missing or broken json block means no actions: the
+    reply is still shown, and nothing is done on a guess."""
+    import json as _json
+    blocks = list(re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S))
+    if not blocks:
+        return text.strip(), []
+    reply = (text[:blocks[-1].start()] + text[blocks[-1].end():]).strip()
+    try:
+        data = _json.loads(blocks[-1].group(1))
+    except ValueError:
+        return reply, []
+    acts = []
+    for a in data.get("actions") or []:
+        if isinstance(a, dict) and str(a.get("do", "")).strip():
+            acts.append({"do": str(a["do"]).strip().lower(), "id": str(a.get("id") or "").strip().upper(),
+                         "text": str(a.get("text") or "").strip()})
+    return reply, acts
 
 
 # ---------- /btw: a short aside with the architect, or the reviewer about its review ----------
