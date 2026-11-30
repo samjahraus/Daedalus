@@ -30,7 +30,8 @@ def fake(r, answer, text="anything", seen=None):
     def disp(repo, message, board, session=None, out=print, last=""):
         if seen is not None:
             seen.append((message, board, session))
-        return {"reply": "", "actions": roles.parse_dispatch(answer)[1], "session": "s1"}
+        reply, acts = roles.parse_dispatch(answer)
+        return {"reply": reply, "actions": acts, "asks": roles.parse_asks(answer), "session": "s1"}
     roles.dispatch = disp
     dash.open_item = lambda repo, ident, ask, out, during_execute=False: (done.append(("open", ident)), "")[1]
     dash.execute = lambda repo, ident, ask, out, only=None: (done.append(("execute", ident)), "")[1]
@@ -47,7 +48,7 @@ def test_actions_are_done_in_order():
     a, b, c = three(r)
     done, _ = fake(r, f'```json\n{{"actions": [{{"do": "open", "id": "{a}"}}, {{"do": "open", "id": "{b}"}}, '
                       f'{{"do": "execute", "id": ""}}, {{"do": "create", "text": "Add moss to the bark"}}]}}\n```')
-    assert done == [("open", a), ("open", b), ("execute", None), ("create", "Add moss to the bark")]
+    assert done == [("open", a), ("open", b), ("create", "Add moss to the bark"), ("execute", None)]  # runs last
 
 
 def test_unknown_ids_are_skipped_not_guessed():
@@ -173,6 +174,61 @@ def test_an_approved_copy_never_runs_unless_you_say_its_different():
         dash.wizard = real
     b = state.reload(b)
     assert dash.duplicate_of(r, b) is None and dash.runnable(r, b, status_of)
+
+
+def test_finish_an_accepted_blueprint_passes_the_check_and_merges():
+    r = make_repo()
+    a, b = three(r)[:2]
+    bp, prev = state.get(r, a), "approved"
+    for to in ("in_progress", "implemented", "in_review", "accepted"):
+        bp.log({"type": "transition", "by": "cli", "from": prev, "to": to})
+        prev = to
+    bp.path.write_text(bp.path.read_text(encoding="utf-8").replace("status: approved", "status: accepted"),
+                       encoding="utf-8")
+    passed, merged = [], []
+    real = (state.pending_tiers, state.record_verify, roles.merge, dash.wizard)
+    state.pending_tiers = lambda repo, bp, *x: [] if passed else ["visual"]
+    state.record_verify = lambda repo, i, tier, verdict, *x, **k: (passed.append((i, tier, verdict)), [])[1]
+    roles.merge = lambda repo, i, out, push=None: (merged.append(i), f"✓ {i} merged")[1]
+    dash.wizard = no_wizard
+    try:
+        _, msg = fake(r, acts(("finish", a, "")))
+    finally:
+        state.pending_tiers, state.record_verify, roles.merge, dash.wizard = real
+    assert passed == [(a, "visual", "pass")] and merged == [a]
+    assert f"✓ {a} visual check passed" in msg and f"✓ {a} merged" in msg
+
+
+def test_nothing_to_run_says_why():
+    r = make_repo()
+    drafts(r, "Leaf Type switch")
+    msg = dash.execute(r, None, lambda p: "", lambda *a: None)
+    assert msg.startswith("nothing can run yet:") and "draft" in msg.lower(), msg
+
+
+def test_everything_for_you_comes_together_at_the_end():
+    r = make_repo()
+    a, b, c = drafts(r, "Leaf Type switch", "Leaf Type switch (draft)", "Something else")
+    real = (dash.wizard, state.validate)
+    dash.wizard = no_wizard
+    state.validate = lambda bp: []
+    try:
+        _, msg = fake(r, f"Dropping the copy.\n```json\n" + '{"actions": [{"do": "drop", "id": "%s"}], '
+                      '"ask": ["What Autumn Color values did you settle on?"]}\n```' % b.id)
+        box = dash.for_you(r, msg).renderable.plain
+    finally:
+        dash.wizard, state.validate = real
+    assert f"✓ {b.id} dropped" in box                                       # what happened
+    assert "? What Autumn Color values did you settle on?" in box            # the architect's question
+    assert f'"approve {a.id}"' in box and f'"approve {c.id}"' in box         # each item waiting, with what to say
+    assert b.id not in box.split("Waiting on you")[1]                        # the dropped one isn't waiting
+    assert dash.for_you(r, "") is not None and "architect asks" not in dash.for_you(r, "").renderable.plain
+
+
+def test_a_plain_answer_lands_at_the_end_too():
+    r = make_repo()
+    fake(r, "BP-001 needs your visual check on the showcase map.")
+    assert "visual check on the showcase map" in dash.for_you(r, "").renderable.plain
 
 
 def test_drafting_skips_rows_that_name_existing_blueprints():

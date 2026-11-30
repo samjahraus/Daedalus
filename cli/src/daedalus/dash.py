@@ -244,8 +244,13 @@ def dashboard(repo: Repo, width: int | None = None):
 def wizard(title: str, options: list[tuple[str, str, bool]], ask, out, body: str = "",
            custom: str | None = "or type your own answer") -> str:
     """Returns the chosen key, or the human's own words. Enter takes the recommended option."""
+    from rich.console import Group
+    from rich.markdown import Markdown
     lines = Text()
-    if body:
+    top = None
+    if body and re.search(r"(?m)^\s*\|.*\|\s*$\n^\s*\|[\s:|-]+\|\s*$", body):
+        top = Markdown(body.strip())        # a checklist table reads as a table, not as pipes
+    elif body:
         lines.append(body.strip() + "\n\n")
     for key, label, rec in options:
         lines.append(f"  {key}  ", style="bold cyan")
@@ -262,8 +267,8 @@ def wizard(title: str, options: list[tuple[str, str, bool]], ask, out, body: str
     if custom:
         hint.append(custom)
     lines.append("\n" + "  ·  ".join(hint), style="dim")
-    ui.console.print(Panel(lines, title=Text(title, style="bold"), title_align="left", border_style="cyan",
-                           padding=(0, 1)))
+    ui.console.print(Panel(Group(top, lines) if top is not None else lines, title=Text(title, style="bold"),
+                           title_align="left", border_style="cyan", padding=(0, 1)))
     keys = {k.upper() for k, _, _ in options}
     while True:
         raw = (ask("› ") or "").strip()
@@ -772,9 +777,21 @@ def execute(repo: Repo, bp_id: str | None, ask, out, only: list[str] | None = No
         done.append(b.id)
         if bp_id:
             break
-    if not done and not bp_id:
-        return "nothing planned to execute"
+    if not done:
+        return nothing_runs_because(repo, bp_id)
     return "back to the dashboard"
+
+
+def nothing_runs_because(repo: Repo, bp_id: str | None = None) -> str:
+    """Why /execute found nothing to run, item by item, instead of a bare 'nothing planned'."""
+    bps = state.all_blueprints(repo)
+    status_of = {b.id: b.status for b in bps}
+    running = running_bp(repo)
+    if bp_id:
+        bps = [b for b in bps if b.id == state.get(repo, bp_id).id]
+    lines = [f"  {b.id} {d['label'].lower()}: {d['why']}" for b in bps
+             if b.status not in ("merged", "abandoned") for d in [describe(repo, b, status_of, running)]]
+    return "nothing can run yet" + (":\n" + "\n".join(lines) if lines else "; there's no open work")
 
 
 def looks_like_id(repo: Repo, text: str) -> bool:
@@ -901,6 +918,88 @@ def _known(repo: Repo, ident: str) -> bool:
         or (repo.root / "plans" / f"{ident}.md").is_file()
 
 
+_TURN: dict[str, dict] = {}
+
+
+def next_step(repo: Repo, b: state.Blueprint, d: dict) -> str:
+    """What the human says or does next for an item that waits on them, in their words."""
+    label, i = d["label"], b.id
+    if label == "Copy":
+        return f"\"drop {i}\""
+    if label == "Needs answers":
+        q = questions.parse(b.text)
+        return (f"answers: {q[0].text}" + (f" (+{len(q) - 1} more)" if len(q) > 1 else "") + f"  → type {i}") if q \
+            else f"type {i}"
+    if label == "Draft":
+        return f"\"finish {i}\" or \"drop {i}\"" if d["why"].startswith("incomplete") else f"\"approve {i}\""
+    if label == "Needs your check":
+        return f"look at it, then \"{i} looks good\" or say what's wrong"
+    if label == "Ready to merge":
+        return f"\"merge {i}\""
+    if label == "Blocked":
+        return f"{d['why']}  → type {i}"
+    return f"type {i}"
+
+
+def for_you(repo: Repo, msg: str = "") -> "Panel | None":
+    """One block at the end of every turn with everything that needs the human: what just happened, the
+    architect's questions, and each item waiting on them with what to say. Nothing else should have to be
+    scrolled back for."""
+    turn = _TURN.pop(str(repo.top), {})
+    body = Text()
+
+    def section(title):
+        if body.plain:
+            body.append("\n")
+        body.append(title + "\n", style="bold dim")
+
+    if msg and msg.strip():
+        section("Done")
+        for line in msg.strip().splitlines():
+            body.append(line + "\n", style="red" if line.lstrip().startswith("✗") else "")
+    if turn.get("reply"):
+        section("Architect")
+        body.append(turn["reply"].strip() + "\n")
+    if turn.get("asks"):
+        section("The architect asks")
+        for q in turn["asks"]:
+            body.append(f"  ? {q}\n", style="yellow")
+    bps = state.all_blueprints(repo)
+    status_of = {x.id: x.status for x in bps}
+    run = running_bp(repo)
+    waiting = []
+    for p in sorted((repo.root / "work").glob("INTAKE-*.md")):
+        meta, text = read_doc(p)
+        if meta.get("status") == "closed":
+            continue
+        q = questions.parse(text)
+        if q:
+            waiting.append((p.stem, intake_title(text), "Needs answers", f"answers: {q[0].text}"
+                            + (f" (+{len(q) - 1} more)" if len(q) > 1 else "") + f"  → type {p.stem}"))
+        elif meta.get("status") == "approved":
+            waiting.append((p.stem, intake_title(text), "Ready to draft", f"type {p.stem}"))
+    for b in bps:
+        d = describe(repo, b, status_of, run)
+        if d["group"] == "needs":
+            waiting.append((b.id, str(b.meta.get("title", "")), d["label"], next_step(repo, b, d)))
+    if waiting:
+        section("Waiting on you")
+        w = max(len(x[0]) for x in waiting)
+        tw = min(36, max(len(x[1]) for x in waiting))
+        lw = max(len(x[2]) for x in waiting)
+        for i, title, label, step in waiting:
+            title = title if len(title) <= tw else title[:tw - 1] + "…"
+            body.append(f"  {i:<{w}}  ", style="bold")
+            body.append(f"{title:<{tw}}  ", style="dim")
+            body.append(f"{label:<{lw}}  ", style="yellow")
+            body.append(step.rstrip() + "\n")
+    if not body.plain:
+        return None
+    body.rstrip()
+    return Panel(body, title=Text("For you", style="bold"), title_align="left", border_style="yellow",
+                 padding=(0, 1))
+
+
 def plain(repo: Repo, text: str, ask, out, command=None) -> str:
     """Plain words: the architect, as the human's manager at the dashboard, reads them with the board in front of
     it, replies, and names the actions. What the human's words ask for is done straight away (their words are the
@@ -912,10 +1011,13 @@ def plain(repo: Repo, text: str, ask, out, command=None) -> str:
                            _DISPATCH.get(key + "#last", ""))
     if r["session"]:
         _DISPATCH[key] = r["session"]
-    if r["reply"]:
-        ui.console.print(Text(r["reply"]))
+    if r["reply"] and r["actions"]:
+        ui.console.print(Text(r["reply"]))      # what it's about to do, while it does it
+    # the end-of-turn block repeats what needs the human: its questions, and its answer when that's all it gave
+    _TURN[key] = {"reply": "" if r["actions"] else r["reply"], "asks": r.get("asks") or []}
     msgs = []
-    for a in r["actions"]:
+    # quick things first, long runs last: "start 002 and show me 003" shows 003 before the worker takes minutes
+    for a in sorted(r["actions"], key=lambda a: a["do"] == "execute"):
         try:
             m = do_action(repo, a, ask, out, command)
         except Refused as e:
@@ -1009,6 +1111,15 @@ def do_action(repo: Repo, a: dict, ask, out, command=None) -> str:
     if do == "finish":
         if b is None:
             return f"✗ finish {ident}: not a blueprint"
+        if b.status == "accepted":                    # close it out: your check passes, then it merges
+            msgs = []
+            for tier in state.pending_tiers(repo, b, None, "merge"):
+                state.record_verify(repo, b.id, tier, "pass", repo.code_id(), "you", note=arg or None)
+                msgs.append(f"✓ {b.id} {tier} check passed")
+            msgs.append(do_action(repo, {"do": "merge", "id": b.id, "text": arg}, ask, out, command))
+            return "\n".join(m for m in msgs if m)
+        if b.status != "draft":
+            return f"{b.id} is {b.status}; nothing to finish"
         roles.finish_drafts(repo, [b], out)
         errs = state.validate(state.reload(b))
         return f"✗ {b.id} still incomplete: {errs[0]}" if errs else f"✓ {b.id} filled in"

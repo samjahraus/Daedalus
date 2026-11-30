@@ -172,8 +172,9 @@ class RunView:
     """Live panel for one headless agent call. Use as a context manager and pass on_act to the harness."""
 
     def __init__(self, run: Run, title: str, who: str, status: str | None = None, con: Console | None = None,
-                 max_rows: int = 12, hint: str = "Ctrl-C stops the run"):
+                 max_rows: int = 12, hint: str = "Ctrl-C stops the run", say: bool = True):
         self.run, self.title, self.who, self.status = run, title, who, status
+        self.say = say       # False when the caller prints the agent's answer itself (no second copy)
         self.con = con or console
         self.max_rows = max_rows
         self.hint = hint
@@ -201,7 +202,7 @@ class RunView:
     def on_act(self, act: Act) -> None:
         if self.live:
             return   # the live panel re-reads the run on every refresh
-        if act.kind == "say":
+        if act.kind == "say" and self.say:
             self.con.print(f"  » {first_line(act.text, 200)}")
         elif act.kind == "step_done":
             for r in self.run.snapshot():
@@ -254,7 +255,7 @@ class RunView:
             if cur:
                 line.append(f"  ▸ {cur.get('text', '')}", style="")
             parts.append(line)
-        if run.said:
+        if run.said and self.say:
             parts.append(Rule(style="dim"))
             said = " ".join(run.said.split())
             parts.append(Text(f"“{said[:300]}{'…' if len(said) > 300 else ''}”", style="italic"))

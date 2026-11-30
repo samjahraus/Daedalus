@@ -130,16 +130,109 @@ def rtk_dir() -> Path | None:
     return d if (d / ("rtk.exe" if os.name == "nt" else "rtk")).is_file() else None
 
 
+def _clean_path() -> str:
+    """PATH without Daedalus's own virtualenv: run through `uv run` (or an activated venv), the agents would
+    otherwise get Daedalus's python, which has none of the project's packages and no pip."""
+    import sys
+    venvs = [v.lower().rstrip("\\/") for v in (os.environ.get("VIRTUAL_ENV"),
+                                               sys.prefix if sys.prefix != sys.base_prefix else None) if v]
+    parts = [p for p in os.environ.get("PATH", "").split(os.pathsep)
+             if not any(p.lower().startswith(v) for v in venvs)]
+    return os.pathsep.join(parts)
+
+
+def project_env(extra: dict | None = None) -> dict:
+    """The environment the project's own tools see (agents and verify commands): the human's, minus Daedalus's
+    virtualenv."""
+    env = {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT", "UV_RUN_RECURSION_DEPTH")}
+    env["PATH"] = _clean_path()
+    env.setdefault("PYTHONDONTWRITEBYTECODE", "1")   # no __pycache__ litter showing up as out-of-scope changes
+    env.update(extra or {})
+    return env
+
+
 def _child_env(extra: dict | None):
-    extra = dict(extra or {})
+    env = project_env()
     rd = rtk_dir()
     if rd:
-        extra["PATH"] = str(rd) + os.pathsep + os.environ.get("PATH", "")
-    if not extra:
-        return None
-    env = dict(os.environ)
-    env.update(extra)
+        env["PATH"] = str(rd) + os.pathsep + env["PATH"]
+    shim = _self_shim()
+    if shim:
+        env["PATH"] = str(shim) + os.pathsep + env["PATH"]
+    env.update(extra or {})
     return env
+
+
+def _self_shim() -> Path | None:
+    """A folder holding a `daedalus` launcher for the very Daedalus that's running, put first on the agents' PATH:
+    when the worker calls `daedalus verify`, it gets the same version and install, never a stale or broken one that
+    happens to be on PATH. Only Daedalus's own command goes in, not its python."""
+    import hashlib
+    import sys
+    import tempfile
+    exe = sys.executable
+    d = Path(tempfile.gettempdir()) / "daedalus-self" / hashlib.sha1(exe.encode()).hexdigest()[:10]
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            f, body = d / "daedalus.cmd", f'@"{exe}" -m daedalus %*\r\n'
+        else:
+            f, body = d / "daedalus", f'#!/bin/sh\nexec "{exe}" -m daedalus "$@"\n'
+        if not f.is_file() or f.read_text(encoding="utf-8") != body:
+            f.write_text(body, encoding="utf-8", newline="")
+            if os.name != "nt":
+                f.chmod(0o755)
+        return d
+    except OSError:
+        return None
+
+
+_own_install = events.own_install
+
+
+def agent_python_problems() -> list[str]:
+    """A python on the agents' PATH that resolves into Daedalus's own install: it has none of the project's
+    packages and no pip, so every script the worker runs fails."""
+    path, own = project_env()["PATH"], _own_install()
+    out = []
+    for exe in ("python", "py", "python3"):
+        found = shutil.which(exe, path=path)
+        if found and own and str(Path(found).resolve()).lower().startswith(own):
+            out.append(f"`{exe}` on the agents' PATH is Daedalus's own python ({found})")
+    out += _agent_daedalus_problems(_child_env(None)["PATH"])
+    return out
+
+
+def _agent_daedalus_problems(path: str) -> list[str]:
+    """The `daedalus` the agents call (`daedalus verify` from inside a run) has to start; a broken install fails
+    every verify the worker tries. One quick --version call."""
+    exe = shutil.which("daedalus", path=path)
+    if not exe:
+        return []
+    try:
+        p = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=30, env=_child_env(None),
+                           encoding="utf-8", errors="replace")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return [f"`daedalus` on the agents' PATH doesn't start ({e})"]
+    if p.returncode != 0:
+        why = events.fail_line(p.stderr or p.stdout, 160)
+        return [f"`daedalus` on the agents' PATH ({exe}) doesn't start: {why}. Reinstall it from your own terminal: "
+                f"uv tool install --editable --force <Daedalus>/cli"]
+    return []
+
+SETUP_FAIL_RE = events.SETUP_FAIL_RE
+SETUP_FAIL_LIMIT = 3
+
+
+def setup_failure(row, own: str) -> str:
+    """'own' when a failed command ran Daedalus's own install (always a setup bug), 'setup' when its output says a
+    module or program is missing, '' otherwise."""
+    if row.verb != "run" or row.status != "fail":
+        return ""
+    text = f"{row.target} {row.extra}"
+    if own and own in text.lower().replace("/", "\\"):
+        return "own"
+    return "setup" if SETUP_FAIL_RE.search(text) else ""
 
 
 def _popen(cmd: list[str], cwd: Path, env: dict | None = None) -> subprocess.Popen:
@@ -161,6 +254,7 @@ class Harness:
         cap = int(cfg.get("max_steps") or 0)
         ctx_cap = int(cfg.get("max_context") or 0)
         capped: list[str] = []
+        own, judged, setup = _own_install(), set(), []
 
         def on_line(line: str):
             for act in events.parse_line(self.name, line):
@@ -169,6 +263,19 @@ class Harness:
                     on_act(act)
             if capped:
                 return
+            for r in list(run.rows):
+                if r.key in judged or r.status == "run":
+                    continue
+                judged.add(r.key)
+                kind = setup_failure(r, own)
+                if kind:
+                    setup.append(f"{r.target[:120]}: {r.extra[:200]}".strip())
+                if kind == "own" or len(setup) >= SETUP_FAIL_LIMIT:
+                    # the toolchain is broken, not the code: every further step would fail the same way
+                    capped.append("setup")
+                    run.errors.append("stopped: the environment is broken, not the work\n  " + "\n  ".join(setup))
+                    proc.terminate()
+                    return
             if cap and len(run.rows) > cap:
                 capped.append("steps")    # going in circles costs a full context per step: stop and ask instead
                 run.errors.append(f"stopped at the step cap ({cap} steps)")

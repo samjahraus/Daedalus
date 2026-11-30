@@ -70,6 +70,27 @@ def last_line(s: str, n: int = 160) -> str:
     return ""
 
 
+# a failed command whose output says the toolchain itself is missing, not the code under work
+SETUP_FAIL_RE = re.compile(r"No module named|ModuleNotFoundError|is not recognized as (?:an internal|the name)|"
+                           r"command not found|No Python at |python was not found", re.I)
+
+
+def own_install() -> str:
+    """Daedalus's own install folder (lowercase), whose python must never be what an agent runs; '' outside a venv."""
+    import sys
+    return str(Path(sys.prefix).resolve()).lower() if sys.prefix != sys.base_prefix else ""
+
+
+def fail_line(s: str, n: int = 160) -> str:
+    """The line of a failed command's output worth keeping: one that says the setup is broken (a missing module or
+    program, Daedalus's own python) if there is one, which often isn't the last line, else the last line."""
+    own = own_install()
+    for line in str(s or "").splitlines():
+        if SETUP_FAIL_RE.search(line) or (own and own in line.lower().replace("/", "\\")):
+            return line.strip()[:n]
+    return last_line(s, n)
+
+
 def _lines(s) -> int:
     s = str(s or "")
     return s.count("\n") + (1 if s and not s.endswith("\n") else 0)
@@ -154,7 +175,7 @@ def claude_acts(ev: dict) -> list[Act]:
                 err = bool(block.get("is_error"))
                 body = _text_of(block.get("content"))
                 acts.append(Act("step_done", key=block.get("tool_use_id", ""), ok=not err,
-                                text=last_line(body) if err else "", data={"out_chars": len(body)}))
+                                text=fail_line(body) if err else "", data={"out_chars": len(body)}))
         return acts
     if t == "result":
         return [Act("done", ok=not ev.get("is_error"), text=str(ev.get("result") or ""),
@@ -194,7 +215,7 @@ def codex_acts(ev: dict) -> list[Act]:
             ok = code == 0 if code is not None else item.get("status") == "completed"
             return [Act("step", key=key, verb="run", target=first_line(cmd, 300)),
                     Act("step_done", key=key, ok=ok,
-                        text="" if ok else f"exit {code}: {last_line(item.get('aggregated_output'), 120)}",
+                        text="" if ok else f"exit {code}: {fail_line(item.get('aggregated_output'), 160)}",
                         data={"out_chars": len(str(item.get("aggregated_output") or ""))})]
         return []
     if it == "file_change":

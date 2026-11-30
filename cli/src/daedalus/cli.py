@@ -327,6 +327,9 @@ def _insights(bp_id: str, calls: list[dict]) -> list[str]:
     if capped and capped[-1].get("capped_by") == "context":
         out.append(f"{bp_id}: a run filled its context (~{int(capped[-1]['capped']) // 1000}k tokens) and was "
                    f"restarted fresh. Check the replay for big reads or command output the pack could have held.")
+    elif capped and capped[-1].get("capped_by") == "setup":
+        out.append(f"{bp_id}: a run was stopped early because its environment was broken (missing modules or "
+                   f"programs). `daedalus doctor` checks the setup the agents get.")
     elif capped:
         out.append(f"{bp_id}: a run hit the step cap ({capped[-1]['capped']} steps). Look at the replay before "
                    f"raising it: a run that long is usually going in circles.")
@@ -892,7 +895,7 @@ recommend, and a choice of options. Enter takes the recommended one.
   /replay, /nav, /precheck ... (/commands lists them). /quit leaves."""
 
 
-def shell(repo: Repo) -> int:
+def shell(repo: Repo, first_msg: str = "") -> int:
     from . import dash
     ctx = Ctx(repo, True)
     sess = _session(repo)
@@ -902,11 +905,16 @@ def shell(repo: Repo) -> int:
 
     safe = answer_or_refuse(ask)
 
-    def draw():
+    def draw(msg: str = ""):
         ui.console.print()
         ui.console.print(dash.dashboard(repo))
+        # last, right above the prompt: what happened, the architect's questions, and everything waiting on you
+        box = dash.for_you(repo, msg)
+        if box:
+            ui.console.print()
+            ui.console.print(box)
 
-    draw()
+    draw(first_msg)
     while True:
         try:
             line = ask("\n> ").strip()
@@ -955,9 +963,7 @@ def shell(repo: Repo) -> int:
             pass   # argparse already printed usage
         except KeyboardInterrupt:
             print("\ninterrupted")
-        draw()
-        if msg:   # last, right above the prompt: the newest thing is always at the bottom
-            ui.console.print(Text(f"\n{msg}", style="bold"))
+        draw(msg or "")
         sys.stdout.flush()
 
 
@@ -1029,11 +1035,15 @@ def main(argv: list[str] | None = None) -> int:
             safe = answer_or_refuse(input)
             msg = dash.plain(repo, " ".join(argv), safe, print,
                              lambda av: run(Ctx(repo, sys.stdin.isatty()), av, ask=safe))
-            if msg:
-                print(msg)
         except Refused as e:
             print(f"refused: {e}", file=sys.stderr)
-        return shell(repo) if sys.stdin.isatty() else 0
+            msg = ""
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            return shell(repo, msg or "")    # its first draw ends with the For you block
+        box = dash.for_you(repo, msg or "")
+        if box:
+            ui.console.print(box)
+        return 0
     try:
         run(Ctx(repo, sys.stdin.isatty()), argv, ask=answer_or_refuse(input))
     except Refused as e:

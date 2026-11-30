@@ -13,6 +13,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import harness
 from .repo import Refused, Repo
 
 
@@ -77,6 +78,10 @@ def checks(repo: Repo | None, login: bool = False) -> list[Check]:
                 code, text = _login_codex()
                 out.append(Check("codex call", "ok" if code == 0 else "fail", text, "" if code == 0 else "codex login"))
     out.append(_rtk())
+    probs = harness.agent_python_problems()
+    out.append(Check("agents' setup", "fail" if probs else "ok",
+                     "; ".join(probs) or "the project's python, and a daedalus that starts",
+                     "see above" if probs else ""))
     if repo:
         uses_proxy = any(str((repo.role(r) or {}).get("proxy", "off")) != "off" for r in ("worker", "reviewer", "architect"))
         if uses_proxy:
@@ -172,7 +177,9 @@ def _verify_programs(repo: Repo) -> list[Check]:
             if not prog or prog in seen:
                 continue
             seen.add(prog)
-            found = Path(prog).is_file() if ("\\" in prog or "/" in prog) else bool(shutil.which(prog))
+            # looked up on the PATH the verify commands actually get, not Daedalus's own
+            found = Path(prog).is_file() if ("\\" in prog or "/" in prog) \
+                else bool(shutil.which(prog, path=harness.project_env()["PATH"]))
             out.append(Check(f"verify: {name}", "ok" if found else "fail", prog,
                              "" if found else "fix the path in .daedalus/project.md, or install it"))
     return out

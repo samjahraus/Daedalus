@@ -47,10 +47,11 @@ def test_routing_is_child_only():
     env = harness._child_env({"ANTHROPIC_BASE_URL": "x"})
     assert env["ANTHROPIC_BASE_URL"] == "x" and "PATH" in {k.upper() for k in env}
     plain = harness._child_env({})
-    if harness.rtk_dir():                                    # rtk installed off PATH: only PATH is added
-        assert plain["PATH"].startswith(str(harness.rtk_dir()))
-    else:
-        assert plain is None                                 # no proxy: the child inherits as before
+    first = plain["PATH"].split(harness.os.pathsep)
+    assert "daedalus-self" in first[0]                       # the running daedalus comes first, then rtk
+    if harness.rtk_dir():
+        assert first[1] == str(harness.rtk_dir())
+    assert "ANTHROPIC_BASE_URL" not in plain or plain["ANTHROPIC_BASE_URL"] != "x"
 
 
 class _Stats(http.server.BaseHTTPRequestHandler):

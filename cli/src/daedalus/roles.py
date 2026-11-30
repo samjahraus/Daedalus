@@ -212,6 +212,7 @@ def handover(repo: Repo, bp: state.Blueprint) -> str:
     if not last.get("capped"):
         return ""
     why = ("filled its context" if last.get("capped_by") == "context"
+           else "ran into a broken environment (since fixed)" if last.get("capped_by") == "setup"
            else f"hit the step cap ({last.get('capped')} steps)")
     changed = sorted(f for f in dirty_now(repo) if not f.startswith(".daedalus/"))
     said = str(last.get("last_said") or "").strip()
@@ -292,7 +293,7 @@ def _call(repo: Repo, role: str, cfg: dict, prompt: str, pack_path: Path, intera
             run.close(res.exit_code)
             res.run = run
         else:
-            with ui.RunView(run, title, who, bp.status if bp else None) as view:
+            with ui.RunView(run, title, who, bp.status if bp else None, say=not cfg.get("_prints_reply")) as view:
                 writer = live.LiveWriter(repo, run, meta, view.on_act)
                 try:
                     res = h.headless(cfg, stdin, repo.top, transcript, run, on_act=writer)
@@ -335,7 +336,8 @@ def _call(repo: Repo, role: str, cfg: dict, prompt: str, pack_path: Path, intera
             if cfg.get("_resume_from"):
                 ev["resumed_from"] = cfg["_resume_from"]
         if res.capped:
-            ev["capped"] = cfg.get("max_steps") if res.capped_by == "steps" else cfg.get("max_context")
+            ev["capped"] = (cfg.get("max_steps") if res.capped_by == "steps" else cfg.get("max_context")
+                            if res.capped_by == "context" else len(res.run.rows) if res.run else 0)
             ev["capped_by"] = res.capped_by
             ev["last_said"] = (res.last_message or "")[-600:]
     res.metrics = ev.get("metrics")
@@ -421,12 +423,24 @@ def _is_blocked(bp: state.Blueprint) -> bool:
     return bool(re.search(r"(?m)^## Blocked\s*$", text))
 
 
+def setup_check(repo: Repo) -> None:
+    """Before a worker run spends anything: the python it gets is the project's, and every verify program exists
+    where the agents and verify will look. A broken setup fails every step, so refuse with the fix instead."""
+    from . import doctor, harness
+    probs = harness.agent_python_problems() + [f"{c.name}: {c.detail}" for c in doctor._verify_programs(repo)
+                                               if c.status == "fail"]
+    if probs:
+        raise Refused("the worker's setup is broken, so the run would fail on every step:\n  " + "\n  ".join(probs)
+                      + "\n`daedalus doctor` shows the fix for each")
+
+
 def work(repo: Repo, bp_id: str, interactive: bool = False, dry_run: bool = False, over_budget: bool = False,
          out=print, proxy_override: str | None = None) -> str:
     bp = state.get(repo, bp_id)
     if not dry_run and bp.status in ("approved", "changes_requested", "escalated", "in_progress"):
         # a proxy that's down refuses the call; check before the status moves, not after
         proxy.ensure(repo, proxy.choose(repo, repo.role("worker"), bp.id, proxy_override), out)
+        setup_check(repo)
     if bp.status in ("approved", "changes_requested", "escalated"):
         if not dry_run:
             state.transition(repo, bp.id, "in_progress", "cli")
@@ -494,7 +508,11 @@ def work(repo: Repo, bp_id: str, interactive: bool = False, dry_run: bool = Fals
             cfg.pop(k, None)
         res = _call(repo, "worker", cfg, base_prompt + handover(repo, bp), path, interactive, bp, dry_run, out)
         bp = state.reload(bp)
-    if res.capped:
+    if res.capped and res.capped_by == "setup":
+        errs = "\n".join((res.run.errors if res.run else [])[-1:])
+        msg, ok = (f"{bp.id}: stopped early, the worker's environment is broken (not the work); still "
+                   f"in_progress.\n{errs}\nFix the setup (`daedalus doctor` checks it), then /work {bp.id}"), False
+    elif res.capped:
         what = ("filled its context again" if res.capped_by == "context"
                 else f"hit the step cap ({cfg.get('max_steps')} steps)")
         msg, ok = (f"{bp.id}: the worker {what} and was stopped; still in_progress. Look at "
@@ -1276,15 +1294,19 @@ DISPATCH_STEPS = 8
 DISPATCH_ACTIONS = """Done straight away (only when the human's words ask for it on those items; otherwise suggest it):
 - show <id>: print a blueprint's summary and status, no questions asked. For "show me", "what's in", "look at".
 - approve <id>: approve a draft. Its open questions, if any, are asked first; an incomplete one is refused.
+  Asking to start, run or build drafts ("start the rest", "go ahead with 003") is asking to approve them.
 - drop <id>: drop a blueprint or close an intake ("delete", "remove", "clean up the copies"). Undoable.
 - restore <id>: bring a dropped blueprint back as a draft.
-- finish <id>: have the architect fill in an incomplete draft.
+- finish <id>: close out a blueprint. On an accepted one it passes the check waiting on the human and merges
+  it ("finish BP-001", "clear it", "BP-001 is done", "ship it"; put "push" in text if they say to push). On an
+  incomplete draft it has the architect fill it in.
 - change <id> <what>: edit a blueprint, intake or plan as told ("make BP-004 wait on BP-003", "rename it").
 - check <id> pass|fail <note>: the human's visual or manual check of an accepted blueprint ("BP-001 looks good",
   "the leaves are too red on BP-001" is a fail with that note).
 - merge <id> [push]: commit only that blueprint's files; put "push" in text when they say to push too.
 - requeue <id>: a stopped blueprint back in line, unchanged.
-- execute <id or empty>: run one blueprint, or everything planned.
+- execute <id or empty>: run one blueprint, or everything planned. Put it after the approves and merges it
+  depends on (a blueprint waiting on another's merge runs only once that one is merged).
 - cleanup: delete merged branches, stale worktree records and old run caches.
 - push: push the current branch.
 Walk-throughs and new work:
@@ -1309,13 +1331,19 @@ def dispatch(repo: Repo, message: str, board: str, session: str | None = None, o
         cfg["effort"] = "low"
     cfg["tools"] = cfg["allowed_tools"] = CHAT_TOOLS
     cfg["max_steps"] = DISPATCH_STEPS
-    rules = (f"Answer with a short reply to the human (one to four sentences: the answer itself if they asked a "
+    cfg["_prints_reply"] = True        # dash.plain prints the reply; the run panel shouldn't quote it too
+    rules =(f"Answer with a short reply to the human (one to four sentences: the answer itself if they asked a "
              f"question, otherwise what you're doing; mention anything you'd suggest but weren't asked to do), then "
              f"one fenced ```json block, the last thing in your message, shaped "
-             f"{{\"actions\": [{{\"do\": \"approve\", \"id\": \"BP-001\", \"text\": \"\"}}]}}. Actions, "
+             f"{{\"actions\": [{{\"do\": \"approve\", \"id\": \"BP-001\", \"text\": \"\"}}], \"ask\": []}}. Put "
+             f"every question you need the human to answer in \"ask\", one short self-contained question each "
+             f"(\"What Autumn Color values did you settle on for BP-001?\"); they're shown together at the end of the "
+             f"turn, so don't rely on the reply for them. Actions, "
              f"in the order the human wants them:\n{DISPATCH_ACTIONS}\n\nThe human's own words are the go-ahead: "
-             f"do what they ask without asking back. But approve, drop, check, merge and push only what their words "
-             f"ask for; never on your own initiative. Use ids exactly as the board shows them; a bare number after "
+             f"do what they ask without asking back, and when they ask for an outcome (\"finish 001 and start the "
+             f"rest\"), send every step it takes, in order (finish BP-001, approve the drafts, then execute), "
+             f"never just the first step with a note telling them to say the next. But approve, drop, check, merge "
+             f"and push only what their words ask for; never on your own initiative. Use ids exactly as the board shows them; a bare number after "
              f"an id means the same prefix (\"BP-003 & 004\" is BP-003 and BP-004); \"it\", \"them\", \"the "
              f"copies\" mean what the conversation or the board points at. If you really can't tell what they "
              f"mean, ask in the reply and send no actions. Read a file only when the board doesn't answer it, and "
@@ -1338,7 +1366,8 @@ def dispatch(repo: Repo, message: str, board: str, session: str | None = None, o
     res = _call(repo, "architect", cfg, prompt, pack_path, False, None, False, out)
     text = (res.last_message if res else "") or ""
     reply, actions = parse_dispatch(text)
-    return {"reply": reply, "actions": actions, "session": res.run.session if res and res.run else None}
+    return {"reply": reply, "actions": actions, "asks": parse_asks(text),
+            "session": res.run.session if res and res.run else None}
 
 
 def parse_dispatch(text: str) -> tuple[str, list[dict]]:
@@ -1359,6 +1388,19 @@ def parse_dispatch(text: str) -> tuple[str, list[dict]]:
             acts.append({"do": str(a["do"]).strip().lower(), "id": str(a.get("id") or "").strip().upper(),
                          "text": str(a.get("text") or "").strip()})
     return reply, acts
+
+
+def parse_asks(text: str) -> list[str]:
+    """The questions the architect put to the human (`"ask": [...]` in its json block), shown together at the end
+    of the turn so none scrolls away."""
+    import json as _json
+    blocks = list(re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S))
+    try:
+        data = _json.loads(blocks[-1].group(1)) if blocks else {}
+    except ValueError:
+        return []
+    asks = data.get("ask") or []
+    return [str(q).strip() for q in (asks if isinstance(asks, list) else [asks]) if str(q).strip()]
 
 
 # ---------- /btw: a short aside with the architect, or the reviewer about its review ----------

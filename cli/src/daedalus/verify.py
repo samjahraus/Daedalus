@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import state
+from . import harness, state
 from .repo import Refused, Repo, section
 
 # ---------- parsers ----------
@@ -87,7 +87,7 @@ def _run_streaming(cmd: str, cwd: Path, log: Path, on_line=None, env: dict | Non
         fh.write(f"\n$ {cmd}\n")
         proc = subprocess.Popen(cmd, cwd=cwd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, encoding="utf-8", errors="replace",
-                                env={**os.environ, **env} if env else None)
+                                env=harness.project_env(env))
         assert proc.stdout is not None
         try:
             for line in proc.stdout:
