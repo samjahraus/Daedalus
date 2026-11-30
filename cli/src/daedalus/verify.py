@@ -202,7 +202,8 @@ def checklist(repo: Repo, tier: str) -> str:
 def verify_blueprint(repo: Repo, bp_id: str, tiers: list[str], ask=input, out=print) -> bool:
     """Run tiers for a blueprint and record each. Human tiers ask instead of running. Returns all-passed."""
     bp = state.get(repo, bp_id)
-    human_only = all(t in repo.config["human_tiers"] for t in tiers)
+    after_accept = set(repo.config["human_tiers"]) | set(repo.config.get("final_tiers") or [])
+    human_only = all(t in after_accept for t in tiers)
     if bp.status not in ("in_progress", "implemented") and not (human_only and bp.status == "accepted"):
         raise Refused(f"verify runs while in_progress or implemented (your human check also once accepted); "
                       f"{bp.id} is '{bp.status}'")

@@ -736,7 +736,8 @@ def run(ctx: Ctx, argv: list[str], ask=input, out=print) -> None:
         out("note logged")
     elif cmd == "verify":
         bp = state.get(repo, a.id)
-        tiers = (a.tiers + a.tier_opts) or ["fast"] + state.pending_tiers(repo, bp, repo.code_id())
+        stage = "final" if bp.status == "accepted" else "review"    # the slow tiers wait until the review accepts
+        tiers = (a.tiers + a.tier_opts) or ["fast"] + state.pending_tiers(repo, bp, repo.code_id(), stage)
         if a.record:
             code = a.commit or repo.code_id()
             for t in tiers:

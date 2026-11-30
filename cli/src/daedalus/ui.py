@@ -438,13 +438,31 @@ class VerifyView:
             self.live.stop()
         return False
 
+    HEARTBEAT_S = 300     # without a live panel: a "still running" line this often, so a long build never looks dead
+    QUIET_S = 30          # with one: after this long without output, the row says so
+
     def start(self, i: int) -> None:
-        self.state[i].update(status="run", t0=time.time())
+        now = time.time()
+        self.state[i].update(status="run", t0=now, last=now)
         if not self.live:
             self.con.print(f"  [{i + 1}/{len(self.steps)}] {self.steps[i][0]}: {self.steps[i][1][:100]}")
+            import threading
+
+            def beat():
+                s = self.state[i]
+                while s["status"] == "run":
+                    time.sleep(1)
+                    t = time.time()
+                    if s["status"] == "run" and t - s.get("beat", s["t0"]) >= self.HEARTBEAT_S:
+                        s["beat"] = t
+                        quiet = t - s["last"]
+                        self.con.print(f"        still running ({clock(t - s['t0'])}"
+                                       + (f", no output for {clock(quiet)})" if quiet >= self.QUIET_S else ")"))
+            threading.Thread(target=beat, daemon=True).start()
 
     def line(self, i: int, text: str, found: list) -> None:
         s = self.state[i]
+        s["last"] = time.time()
         s["lines"] += 1
         if text.strip():
             s["tail"] = " ".join(text.split())[:120]
@@ -473,7 +491,10 @@ class VerifyView:
                     else Text("✗", style="red") if st == "fail" else Text("·", style="dim"))
             dur = clock((s["t1"] or time.time()) - s["t0"]) if s["t0"] else ""
             lines = f"{s['lines']} lines" if s["lines"] else ""
-            tail = s["tail"] if st == "run" else (f"exit {s['code']}" if st == "fail" else "")
+            quiet = time.time() - s.get("last", s["t0"] or time.time()) if st == "run" else 0
+            tail = ((f"no output for {clock(quiet)}, still running" + (f" · last: {s['tail']}" if s["tail"] else "")
+                     if quiet >= self.QUIET_S else s["tail"]) if st == "run"
+                    else (f"exit {s['code']}" if st == "fail" else ""))
             t.add_row(icon, Text(name, style="bold" if st == "run" else ""), Text(dur, style="dim"),
                       Text(lines, style="dim"), Text(tail, style="dim" if st == "run" else "red"))
         parts = [t]

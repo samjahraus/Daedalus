@@ -37,6 +37,11 @@ def run(repo: Repo, bp_id: str, out=print, proxy_override: str | None = None) ->
                 return _stop(repo, bp_id, f"{bp_id} is escalated to you; see `daedalus resume {bp_id}`",
                              needs_you=True)
             if st == "accepted":
+                final = state.pending_tiers(repo, bp, repo.code_id(), "final")
+                if final:     # the slow ones, once, now that the review won't send the code back
+                    live.set_loop(repo, bp_id, f"verify {' '.join(final)}")
+                    verify.verify_blueprint(repo, bp_id, final, ask=_no_ask, out=out)
+                    continue  # a failure moved it back to in_progress for the worker
                 human = state.pending_tiers(repo, bp, None, "merge")
                 if human:
                     return _stop(repo, bp_id, f"{bp_id} is accepted; your {' and '.join(human)} check comes "

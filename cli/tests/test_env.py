@@ -99,6 +99,44 @@ def test_worker_refuses_when_a_verify_program_is_missing():
         doctor._verify_programs = real
 
 
+def test_slow_tiers_wait_until_the_review_accepts():
+    from daedalus import state
+
+    class B:
+        risk, tags = "high", ["visual"]
+
+        def lst(self, k):
+            return []
+
+    class R:
+        config = {"verify_gates": {"high": ["fast", "full", "package", "visual"]}, "human_tiers": ["visual"],
+                  "final_tiers": ["package"]}
+
+        def project_commands(self):
+            return {"verify": {}}
+
+    assert state.required_tiers(R(), B(), "review") == ["full"]          # every verify round: just these
+    assert state.required_tiers(R(), B(), "final") == ["package"]        # once, after the reviewer accepts
+    assert state.required_tiers(R(), B(), "merge") == ["visual"]         # yours
+    R.config["final_tiers"] = []
+    assert state.required_tiers(R(), B(), "review") == ["full", "package"]   # opt out: back before review
+
+
+def test_a_quiet_step_says_its_still_running():
+    import io
+    import time
+    from rich.console import Console
+    from daedalus import ui
+    buf = io.StringIO()
+    v = ui.VerifyView("package", [("strict_package", "verify_package.ps1")], con=Console(file=buf, width=100))
+    v.HEARTBEAT_S, v.QUIET_S = 1, 0
+    with v:
+        v.start(0)
+        time.sleep(2.6)
+        v.end(0, 0)
+    assert "still running" in buf.getvalue() and "no output for" in buf.getvalue(), buf.getvalue()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

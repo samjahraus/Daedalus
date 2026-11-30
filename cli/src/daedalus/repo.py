@@ -26,6 +26,7 @@ DEFAULT_CONFIG = {
                "max_steps": {"worker": 60, "reviewer": 25, "architect": 30}},
     "verify_gates": {"low": ["fast", "full"], "med": ["fast", "full"], "high": ["fast", "full", "visual"]},
     "human_tiers": ["visual"],
+    "final_tiers": ["package"],     # slow machine tiers: run once after the reviewer accepts, not every round
     "warnings_fail": [],
     "pack_budgets": {"core": 6000, "project": 4000, "blueprint": 20000, "call": 40000, "files": 8000},
     "base_branch": "main",

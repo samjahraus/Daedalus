@@ -69,7 +69,12 @@ gates:
   med:  { approve: you, merge: you }
   high: { approve: you, critique: second_model, merge: you }
 
-# Verify tiers required before review, by risk.
+# Verify tiers required, by risk. They run before review, except:
+# - human_tiers (visual) are your check after the reviewer accepts;
+# - final_tiers are slow machine tiers (a strict package build) that run once after the reviewer accepts, so a
+#   verify retry or a review round never pays for them again. Both must pass before merge.
+human_tiers: [visual]
+final_tiers: [package]
 verify_gates:
   low:  [fast, full]
   med:  [fast, full]

@@ -197,8 +197,11 @@ def required_tiers(repo: Repo, bp: Blueprint, stage: str | None = None) -> list[
             pass
     tiers -= {"fast"}
     human = set(repo.config["human_tiers"])
+    final = set(repo.config.get("final_tiers") or []) - human
     if stage == "review":
-        tiers -= human
+        tiers -= human | final
+    elif stage == "final":
+        tiers &= final          # slow machine tiers (a strict package build): once, after the reviewer accepts
     elif stage == "merge":
         tiers &= human
     return sorted(tiers)
@@ -263,6 +266,10 @@ def check_preconditions(repo: Repo, bp: Blueprint, target: str) -> None:
         if len(set(commits.values()) - {None}) > 1:
             raise Refused(f"required tiers passed on different code: {commits}. Rerun the stale ones.")
     elif target == "merged":
+        final = pending_tiers(repo, bp, repo.code_id(), "final")
+        if final:
+            raise Refused(f"the {' and '.join(final)} verify hasn't passed on this code yet; `daedalus execute "
+                          f"{bp.id}` runs it")
         pend = pending_tiers(repo, bp, None, "merge")
         if pend:
             raise Refused(f"your {' and '.join(pend)} check hasn't passed yet; do it before merging")
@@ -330,7 +337,7 @@ def record_verify(repo: Repo, bp_id: str, tier: str, result: str, commit: str, b
     """Record a verify run. Returns follow-up messages (bounce, escalation). A human tier's `note` is what
     the worker reads next attempt when it failed."""
     bp = get(repo, bp_id)
-    human = tier in repo.config["human_tiers"]
+    human = tier in repo.config["human_tiers"] or tier in (repo.config.get("final_tiers") or [])
     if bp.status not in ("in_progress", "implemented") and not (human and bp.status == "accepted"):
         raise Refused(f"verify runs while in_progress or implemented (a human tier also once accepted); "
                       f"{bp.id} is '{bp.status}'")
@@ -408,6 +415,9 @@ def next_step(repo: Repo, bp: Blueprint, all_status: dict[str, str], code: str |
     if st == "in_review":
         return "reviewer", f"/review {bp.id}"
     if st == "accepted":
+        final = pending_tiers(repo, bp, repo.code_id(), "final")
+        if final:
+            return "cli", f"/verify {bp.id} {' '.join(final)}"
         human = pending_tiers(repo, bp, None, "merge")
         if human:
             return "you", f"/verify {bp.id} {' '.join(human)}"

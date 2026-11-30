@@ -74,6 +74,10 @@ def describe(repo: Repo, b: state.Blueprint, status_of: dict, running: str | Non
     if st == "escalated":
         return _d("Blocked", "bold red", _block_reason(b), "needs")
     if st == "accepted":
+        final = state.pending_tiers(repo, b, repo.code_id(), "final")
+        if final:
+            return _d("Accepted", "bright_blue", f"reviewer accepted it; {' and '.join(final)} verify runs next "
+                      f"(/execute)", "ready")
         human = state.pending_tiers(repo, b, None, "merge")
         if human:
             return _d("Needs your check", "bold yellow", f"accepted by the reviewer; your {' and '.join(human)} "
