@@ -26,7 +26,7 @@ TRANSITIONS: dict[str, tuple[set[str], set[str]]] = {
     "changes_requested": ({"in_review"}, {"reviewer", "cli"}),
     "merged":            ({"accepted"}, {"you"}),
     "escalated":         (OPEN | {"draft"}, set(ACTORS)),
-    "draft":             ({"escalated"}, {"you"}),
+    "draft":             ({"escalated", "abandoned"}, {"you"}),     # abandoned -> draft: restore
     "abandoned":         ({"draft", "escalated"}, {"you"}),
 }
 

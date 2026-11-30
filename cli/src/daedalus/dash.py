@@ -34,6 +34,10 @@ def describe(repo: Repo, b: state.Blueprint, status_of: dict, running: str | Non
                   "needs")
     if running and running == b.id:
         return _d("Working", "bold bright_cyan", _loop_phase(repo), "flight")
+    if st in ("draft", "approved"):
+        twin = duplicate_of(repo, b)
+        if twin:
+            return _d("Copy", "bold red", f"same work as {twin.id}; drop it (it won't run)", "needs")
     if st in ("approved", "in_progress", "changes_requested"):
         s = roles.step_up_pending(repo, b)
         if s:
@@ -334,21 +338,46 @@ def open_blueprint(repo: Repo, b: state.Blueprint, ask, out, during_execute: boo
             f"then open it again.")
         return ""
 
+    twin = duplicate_of(repo, b) if st in ("draft", "approved") else None
+    if twin:
+        pick = wizard("A copy of other work", [("A", "Drop it", True), ("B", "It's different work, keep it", False),
+                                               ("C", "Leave it for now", False)], ask, out,
+                      body=f"Same title as {twin.id} ({twin.meta.get('title')}, {twin.status}). A copy never runs.",
+                      custom=None)
+        if pick == "A":
+            return _drop(repo, b)
+        if pick != "B":
+            return ""
+        b.log({"type": "not_a_copy", "by": "you", "of": twin.id})
+        return open_blueprint(repo, state.reload(b), ask, out, during_execute)
+
     if st == "draft":
         n = ask_questions(b.path, "Open questions", ask, out)
         b = state.reload(b)
         errs = state.validate(b)
         if errs:
-            pick = wizard("It isn't complete yet", [("A", "Ask the architect to finish it", True),
-                                                    ("B", "Drop it", False)], ask, out,
-                          body="; ".join(errs), custom="or say what to change")
+            body = "; ".join(errs)
+            if asked_architect:
+                body += "\nThe architect has had a go and it still isn't complete."
+            finish = not asked_architect          # once the architect has had a go, don't recommend paying again
+            options = [("A", "Drop it", not finish)]
+            if not asked_architect:
+                options.append(("B", "Ask the architect to finish it", finish))
+            options.append(("C", "Leave it for now", False))
+            pick = wizard("It isn't complete yet", options, ask, out,
+                          body=body, custom="or say what to change in it")
             if pick == "A":
-                roles.finish_drafts(repo, [b], out)
-                return open_blueprint(repo, state.reload(b), ask, out)
-            if pick == "B":
                 return _drop(repo, b)
-            roles.revise_headless(repo, b.path, pick, b, out)
-            return open_blueprint(repo, state.reload(b), ask, out)
+            if pick == "C":
+                return ""
+            if pick == "B" and not asked_architect:
+                roles.finish_drafts(repo, [b], out)
+            else:
+                roles.revise_headless(repo, b.path, pick, b, out)
+            b = state.reload(b)
+            if state.validate(b):          # one more look, never the same loop again
+                return open_blueprint(repo, b, ask, out, during_execute, asked_architect=True)
+            return open_blueprint(repo, b, ask, out, during_execute)
         body = _summary(b, repo) + (f"\n\n{n} answer{'s' if n != 1 else ''} recorded under Decisions." if n else "")
         pick = wizard("Go ahead?", [("A", "Approve and execute now", not during_execute),
                                     ("B", "Approve, execute later", during_execute),
@@ -527,6 +556,22 @@ def _summary(b: state.Blueprint, repo: Repo | None = None) -> str:
     return "\n".join(lines)
 
 
+def _norm_title(t) -> str:
+    t = re.sub(r"\((draft|approved|accepted)[^)]*\)?", "", str(t or ""), flags=re.I)   # "(draft)" from the old bug
+    return " ".join(re.findall(r"[a-z0-9]+", t.lower()))
+
+
+def duplicate_of(repo: Repo, b: state.Blueprint) -> state.Blueprint | None:
+    """An older blueprint, not dropped, with the same title: this one is a copy of it."""
+    mine = _norm_title(b.meta.get("title"))
+    if not mine or any(e.get("type") == "not_a_copy" for e in b.events()):
+        return None
+    for o in state.all_blueprints(repo):
+        if o.id < b.id and o.status != "abandoned" and _norm_title(o.meta.get("title")) == mine:
+            return o
+    return None
+
+
 def _drop(repo: Repo, b: state.Blueprint) -> str:
     if b.status not in ("draft", "escalated"):
         state.transition(repo, b.id, "escalated", "you", "dropping")
@@ -689,6 +734,8 @@ def runnable(repo: Repo, b: state.Blueprint, status_of: dict) -> bool:
         return False
     if roles.step_up_pending(repo, b):
         return False
+    if b.status == "approved" and duplicate_of(repo, b):
+        return False                   # a copy of other work: never built twice
     if b.status == "approved" and any(status_of.get(x) not in state.DONE_FOR_DEPS for x in b.lst("blocked_by")):
         return False
     if checkout_holder(repo, b, status_of):
@@ -816,8 +863,10 @@ def board_text(repo: Repo) -> str:
         d = describe(repo, b, status_of, run)
         if d["group"] == "done":
             continue
+        twin = duplicate_of(repo, b)
         lines.append(f"- {b.id} [{b.status}] {b.meta.get('title')}: {d['label']}, {d['why']}"
-                     + (f" (risk {b.risk})" if b.risk else "") + (" (visual)" if "visual" in b.tags else ""))
+                     + (f" (risk {b.risk})" if b.risk else "") + (" (visual)" if "visual" in b.tags else "")
+                     + (f" (copy of {twin.id})" if twin else ""))
     plans = sorted((repo.root / "plans").glob("*.md")) if (repo.root / "plans").is_dir() else []
     lines += [f"- plan {p.stem}" for p in plans]
     done = [b.id for b in bps if b.status in ("merged", "abandoned")]
@@ -853,42 +902,131 @@ def _known(repo: Repo, ident: str) -> bool:
 
 
 def plain(repo: Repo, text: str, ask, out, command=None) -> str:
-    """Plain words: the architect reads them with the board in front of it, replies (the answer, when it's a
-    question), and names the actions. Daedalus then does them here, so every gate still comes up as its usual
-    choice. `command(argv)` runs a CLI command (push, cleanup)."""
+    """Plain words: the architect, as the human's manager at the dashboard, reads them with the board in front of
+    it, replies, and names the actions. What the human's words ask for is done straight away (their words are the
+    go-ahead); a wizard comes up only where something is genuinely undecided (open questions, mixed files at a
+    merge, stepping up a model). `command(argv)` runs a CLI command (push)."""
     key = str(repo.top)
     with ui.console.status("[dim]architect is reading that…[/dim]"):
-        r = roles.dispatch(repo, text, board_text(repo), _DISPATCH.get(key), lambda *a: None)
+        r = roles.dispatch(repo, text, board_text(repo), _DISPATCH.get(key), lambda *a: None,
+                           _DISPATCH.get(key + "#last", ""))
     if r["session"]:
         _DISPATCH[key] = r["session"]
     if r["reply"]:
         ui.console.print(Text(r["reply"]))
     msgs = []
     for a in r["actions"]:
-        do, ident, arg = a["do"], a["id"], a["text"]
-        if do in ("open", "execute", "ask_reviewer") and ident and not _known(repo, ident):
-            msgs.append(f"(skipped {do} {ident}: no such item)")
-            continue
-        if do == "open":
-            msgs.append(open_item(repo, ident, ask, out))
-        elif do == "next":
-            ids = waiting_on_you(repo)
-            if not ids:
-                msgs.append("Nothing is waiting on you.")
-            for i in ids:
-                msgs.append(open_item(repo, i, ask, out))
-        elif do == "execute":
-            msgs.append(execute(repo, ident or None, ask, out))
-        elif do == "create" and arg:
-            msgs.append(create(repo, arg, ask, out))
-        elif do == "patch" and arg:
-            msgs.append(patch(repo, arg, ask, out))
-        elif do == "plan" and arg:
-            msgs.append(plan(repo, arg, ask, out))
-        elif do == "ask_reviewer" and ident:
-            msgs.append(btw(repo, f"{ident} {arg or 'What should I know about this one?'}", ask, out))
-        elif do in ("push", "cleanup") and command:
-            command([do])
-        elif do == "status":
-            pass                       # the shell redraws the dashboard after every command
-    return "\n".join(m for m in msgs if m)
+        try:
+            m = do_action(repo, a, ask, out, command)
+        except Refused as e:
+            m = f"✗ {a['do']} {a['id']}: {e}".replace("  ", " ")
+        if m:
+            msgs.append(m)
+    _DISPATCH[key + "#last"] = "\n".join(msgs) or "(no actions)"
+    return "\n".join(msgs)       # the shell prints these under the redrawn board, right above the prompt
+
+
+def do_action(repo: Repo, a: dict, ask, out, command=None) -> str:
+    do, ident, arg = a["do"], a["id"], a["text"]
+    needs_id = ("open", "show", "approve", "drop", "restore", "check", "merge", "requeue", "change", "finish",
+                "ask_reviewer")
+    if do in needs_id and not _known(repo, ident):
+        return f"✗ {do} {ident or '(no id)'}: no such item"
+    b = state.get(repo, ident) if do in needs_id and ident.startswith(("BP-", "SP-")) else None
+    if do == "show":
+        if b is None:
+            return open_item(repo, ident, ask, out)
+        status_of = {x.id: x.status for x in state.all_blueprints(repo)}
+        _header(repo, b, describe(repo, b, status_of, running_bp(repo)))
+        out(_summary(b, repo))
+        return ""
+    if do == "open":
+        return open_item(repo, ident, ask, out)
+    if do == "next":
+        ids = waiting_on_you(repo)
+        return "\n".join(m for m in (open_item(repo, i, ask, out) for i in ids) if m) or "Nothing is waiting on you."
+    if do == "approve":
+        if b is None:
+            if ident.startswith("INTAKE-"):
+                return open_item(repo, ident, ask, out)     # approving an intake means drafting: its own flow
+            return f"✗ approve {ident}: only blueprints and intakes are approved"
+        if b.status != "draft":
+            return f"{b.id} is already {b.status}"
+        twin = duplicate_of(repo, b)
+        if twin:
+            return f"✗ approve {b.id}: it's a copy of {twin.id}"
+        if questions.parse(b.text):
+            ask_questions(b.path, "Open questions", ask, out)       # the one thing only you can settle
+            b = state.reload(b)
+        errs = state.validate(b)
+        if errs:
+            return f"✗ approve {b.id}: {errs[0]} (say \"finish {b.id}\" to have the architect fill it in)"
+        state.transition(repo, b.id, "approved", "you", "approved in plain words")
+        return f"✓ {b.id} approved"
+    if do == "drop":
+        if b is None:
+            p = next((repo.root / "work").glob(f"{ident}*.md"), None)
+            if p is None:
+                return f"✗ drop {ident}: not a blueprint or intake"
+            set_field(p, "status", "closed")
+            return f"✓ {ident} closed"
+        if b.status in ("merged", "abandoned"):
+            return f"{b.id} is already {b.status}"
+        _drop(repo, b)
+        return f"✓ {b.id} dropped (\"restore {b.id}\" brings it back)"
+    if do == "restore":
+        if b is None or b.status != "abandoned":
+            return f"✗ restore {ident}: it isn't dropped"
+        state.transition(repo, b.id, "draft", "you", "restored")
+        return f"✓ {b.id} back as a draft"
+    if do == "check":
+        if b is None or b.status != "accepted":
+            return f"✗ check {ident}: there's no check waiting on you"
+        pend = state.pending_tiers(repo, b, None, "merge")
+        if not pend:
+            return f"{b.id} has no check waiting; it's ready to merge"
+        fail = arg.lower().startswith(("fail", "wrong", "bad", "no"))
+        note = re.sub(r"^(pass|fail|wrong|bad|no)\b[:,]?\s*", "", arg, flags=re.I) or None
+        msgs = state.record_verify(repo, b.id, pend[0], "fail" if fail else "pass", repo.code_id(), "you", note=note)
+        return f"✓ {b.id} {pend[0]} check {'failed' if fail else 'passed'}" + (f"; {'; '.join(msgs)}" if msgs else "")
+    if do == "merge":
+        if b is None or b.status != "accepted":
+            return f"✗ merge {ident}: only accepted blueprints merge"
+        if state.pending_tiers(repo, b, None, "merge"):
+            return f"✗ merge {b.id}: your {state.pending_tiers(repo, b, None, 'merge')[0]} check comes first"
+        from . import gitops
+        if repo.is_git() and gitops.blueprint_files(repo, b)[1]:
+            return open_item(repo, b.id, ask, out)          # files mixed with other changes: that's a real choice
+        return roles.merge(repo, b.id, out, push="push" in arg.lower() or None)
+    if do == "requeue":
+        return "✓ " + state.requeue(repo, b.id) if b else f"✗ requeue {ident}: not a blueprint"
+    if do == "change" and arg:
+        target = b.path if b else next((repo.root / "work").glob(f"{ident}*.md"), None)
+        if target is None:
+            return f"✗ change {ident}: can't find its file"
+        roles.revise_headless(repo, target, arg, b, out)
+        return f"✓ {ident} changed; \"show {ident}\" to look"
+    if do == "finish":
+        if b is None:
+            return f"✗ finish {ident}: not a blueprint"
+        roles.finish_drafts(repo, [b], out)
+        errs = state.validate(state.reload(b))
+        return f"✗ {b.id} still incomplete: {errs[0]}" if errs else f"✓ {b.id} filled in"
+    if do == "execute":
+        return execute(repo, ident or None, ask, out)
+    if do == "create" and arg:
+        return create(repo, arg, ask, out)
+    if do == "patch" and arg:
+        return patch(repo, arg, ask, out)
+    if do == "plan" and arg:
+        return plan(repo, arg, ask, out)
+    if do == "ask_reviewer" and ident:
+        return btw(repo, f"{ident} {arg or 'What should I know about this one?'}", ask, out)
+    if do == "cleanup":
+        from . import gitops
+        done = gitops.cleanup(repo)
+        return "✓ cleaned up: " + (", ".join(done[:8]) + (" ..." if len(done) > 8 else "") if done else "nothing to clean")
+    if do == "push":
+        from . import gitops
+        return "✓ " + gitops.push(repo)
+    return ""

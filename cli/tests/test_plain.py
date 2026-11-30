@@ -27,7 +27,7 @@ def fake(r, answer, text="anything", seen=None):
     """Run dash.plain with a scripted architect; returns (what was done, the message)."""
     done = []
     real = (roles.dispatch, dash.open_item, dash.execute, dash.create)
-    def disp(repo, message, board, session=None, out=print):
+    def disp(repo, message, board, session=None, out=print, last=""):
         if seen is not None:
             seen.append((message, board, session))
         return {"reply": "", "actions": roles.parse_dispatch(answer)[1], "session": "s1"}
@@ -81,6 +81,98 @@ def test_next_opens_what_waits_on_you():
     state.transition(r, a, "escalated", "cli", "stopped by the human")
     done, _ = fake(r, '```json\n{"actions": [{"do": "next"}]}\n```')
     assert done == [("open", a)]
+
+
+def drafts(r, *titles):
+    from daedalus import scaffold
+    out = []
+    for t in titles:
+        p = scaffold.create(r, "blueprint", t)
+        out.append(state.get(r, "-".join(p.parent.name.split("-")[:2])))
+    return out
+
+
+def no_wizard(*a, **k):
+    raise AssertionError("asked when the human's words already said it")
+
+
+def acts(*items):
+    import json
+    return "```json\n" + json.dumps({"actions": [dict(zip(("do", "id", "text"), i)) for i in items]}) + "\n```"
+
+
+def test_your_words_are_the_go_ahead_drop_and_restore():
+    r = make_repo()
+    a, b, c = drafts(r, "Leaf Type switch", "Leaf Type switch (draft)", "Something else")
+    assert dash.duplicate_of(r, b).id == a.id and dash.duplicate_of(r, a) is None and dash.duplicate_of(r, c) is None
+    assert f"(copy of {a.id})" in dash.board_text(r)
+    real = dash.wizard
+    dash.wizard = no_wizard
+    try:
+        _, msg = fake(r, acts(("drop", b.id, ""), ("drop", c.id, "")))
+        assert state.reload(b).status == "abandoned" and state.reload(c).status == "abandoned"
+        assert state.reload(a).status == "draft" and f"✓ {b.id} dropped" in msg
+        _, msg = fake(r, acts(("restore", c.id, "")))
+        assert state.reload(c).status == "draft" and "back as a draft" in msg
+    finally:
+        dash.wizard = real
+
+
+def test_approve_in_plain_words():
+    r = make_repo()
+    a, b = drafts(r, "Leaf Type switch", "Leaf Type switch (draft)")
+    real = (dash.wizard, state.validate)
+    dash.wizard = no_wizard
+    try:
+        _, msg = fake(r, acts(("approve", a.id, "")))
+        assert "✗" in msg and state.reload(a).status == "draft"          # incomplete: refused, with the reason
+        state.validate = lambda bp: []
+        _, msg = fake(r, acts(("approve", a.id, ""), ("approve", b.id, "")))
+        assert state.reload(a).status == "approved" and f"✓ {a.id} approved" in msg
+        assert state.reload(b).status == "draft" and "copy of" in msg      # a copy is never approved
+        _, msg = fake(r, acts(("merge", a.id, ""), ("check", a.id, "pass")))
+        assert msg.count("✗") == 2                                         # not accepted: nothing to merge or check
+    finally:
+        dash.wizard, state.validate = real
+
+
+def test_incomplete_wizard_never_loops():
+    r = make_repo()
+    a, b = drafts(r, "Leaf Type switch", "Leaf Type switch (draft)")
+    picks, finished = [], []
+    real = (dash.wizard, roles.finish_drafts, dash.ask_questions)
+    def wiz(title, options, ask, out, body="", custom=None):
+        picks.append((title, [(k, l, rec) for k, l, rec in options]))
+        return "B" if len(picks) == 1 else "C"
+    dash.wizard, dash.ask_questions = wiz, lambda *x, **k: 0
+    roles.finish_drafts = lambda repo, bps, out: finished.append(bps[0].id)
+    try:
+        dash.open_blueprint(r, state.reload(a), lambda p: "", lambda *x: None)        # not a copy, incomplete
+        first, second = picks
+        assert first[0] == "It isn't complete yet" and ("B", "Ask the architect to finish it", True) in first[1]
+        assert finished == [a.id]
+        assert all("finish" not in l for _, l, _ in second[1]) and second[1][0] == ("A", "Drop it", True)
+        picks.clear()
+        dash.open_blueprint(r, state.reload(b), lambda p: "", lambda *x: None)        # a copy: drop comes first
+        assert picks[0][0] == "A copy of other work" and picks[0][1][0] == ("A", "Drop it", True)
+    finally:
+        dash.wizard, roles.finish_drafts, dash.ask_questions = real
+
+
+def test_an_approved_copy_never_runs_unless_you_say_its_different():
+    r = make_repo()
+    a = roles.patch_blueprint(r, "Atlas leaf pipeline")
+    b = roles.patch_blueprint(r, "Atlas leaf pipeline (approved)")
+    status_of = {x.id: x.status for x in state.all_blueprints(r)}
+    assert not dash.runnable(r, b, status_of) and dash.describe(r, b, status_of, None)["label"] == "Copy"
+    real = dash.wizard
+    dash.wizard = lambda title, options, ask, out, body="", custom=None: "B" if title.startswith("A copy") else "B"
+    try:
+        dash.open_blueprint(r, state.reload(b), lambda p: "", lambda *x: None)
+    finally:
+        dash.wizard = real
+    b = state.reload(b)
+    assert dash.duplicate_of(r, b) is None and dash.runnable(r, b, status_of)
 
 
 def test_drafting_skips_rows_that_name_existing_blueprints():

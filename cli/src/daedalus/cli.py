@@ -879,10 +879,11 @@ recommend, and a choice of options. Enter takes the recommended one.
   /create <idea>     the architect breaks it into blueprints and asks what it needs to know
   /patch <tiny fix>  straight to the worker, no architect call, cheaper review (small, low-risk changes only)
   /plan <idea>       start or change a plan document ("add to the rewrite plan that ...")
-  plain words        the architect reads them against the board, answers questions, and says what to do:
-                     "approve BP-001, show me BP-003 & 004" opens each with its choices (approving stays yours),
-                     "what's next?" walks through what waits on you, new work goes to /create. Slash commands
-                     and a bare id (BP-003) skip the architect.
+  plain words        steer it like a manager: the architect reads you against the board and Daedalus does it,
+                     no wizard in between. "approve BP-003 & 004", "drop the copies", "restore BP-005",
+                     "BP-001 looks good, merge it", "make BP-004 wait on BP-003", "clean up", "what's next?"
+                     (walks through what waits on you), "add moss to the bark" (new work). It only does what
+                     you asked; anything else it suggests in its reply. Slash commands and a bare id skip it.
   /btw [BP] <words>  a quick chat: the architect about the project, or the reviewer about a blueprint's review;
                      follow up as long as you like, Enter ends it; a suggestion it makes becomes a choice
   /merge <BP>        commit only that blueprint's files (asks before pushing)  ·  /push  ·  /cleanup
