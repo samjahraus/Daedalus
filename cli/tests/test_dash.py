@@ -89,8 +89,10 @@ def test_wizard_enter_letter_and_own_words():
     assert dash.wizard("Go?", opts, ask, said.append) == "A"
     assert dash.wizard("Go?", opts, ask, said.append) == "B" and said            # "x" re-asked, then "b"
     assert dash.wizard("Go?", opts, ask, said.append) == "make it blue please"
-    no_custom = iter(["something long", "a"])
-    assert dash.wizard("Merge?", opts, lambda p: next(no_custom), said.append, custom=None) == "A"
+    no_custom = iter(["something long", "a"])     # words at a fixed choice: its do-nothing option, and on to Daedalus
+    dash.QUEUED.clear()
+    assert dash.wizard("Merge?", opts, lambda p: next(no_custom), said.append, custom=None) == "B"
+    assert "something long" in dash.QUEUED.pop()
 
 
 def test_ask_questions_records_in_another_file():

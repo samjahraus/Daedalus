@@ -879,15 +879,15 @@ def _session(repo: Repo):
 SHELL_HELP = """Type an id (BP-003, INTAKE-002, or a plan's name) to open it: why it's where it is, what I'd
 recommend, and a choice of options. Enter takes the recommended one.
 
-  /execute [BP]      run everything planned, or one blueprint, until it needs you
+  plain words        talk to Daedalus like a project manager: it reads you against the board and does it, then
+                     looks at what happened and finishes the job or tells you what's left. "approve BP-003 &
+                     004", "drop the copies", "BP-001 looks good, merge it", "give me the questions for BP-002"
+                     (a wizard), "what's next?", "add moss to the bark" (new work, to the architect). It only
+                     does what you asked. Its questions stay in For you until you answer ("answer").
+  /execute [BP]      run everything planned, or one blueprint, in the background; keep going meanwhile (/stop)
   /create <idea>     the architect breaks it into blueprints and asks what it needs to know
   /patch <tiny fix>  straight to the worker, no architect call, cheaper review (small, low-risk changes only)
   /plan <idea>       start or change a plan document ("add to the rewrite plan that ...")
-  plain words        steer it like a manager: the architect reads you against the board and Daedalus does it,
-                     no wizard in between. "approve BP-003 & 004", "drop the copies", "restore BP-005",
-                     "BP-001 looks good, merge it", "make BP-004 wait on BP-003", "clean up", "what's next?"
-                     (walks through what waits on you), "add moss to the bark" (new work). It only does what
-                     you asked; anything else it suggests in its reply. Slash commands and a bare id skip it.
   /btw [BP] <words>  a quick chat: the architect about the project, or the reviewer about a blueprint's review;
                      follow up as long as you like, Enter ends it; a suggestion it makes becomes a choice
   /merge <BP>        commit only that blueprint's files (asks before pushing)  ·  /push  ·  /cleanup
@@ -900,6 +900,7 @@ def shell(repo: Repo, first_msg: str = "") -> int:
     from . import dash
     ctx = Ctx(repo, True)
     sess = _session(repo)
+    dash.BACKGROUND = True      # /execute runs in its own process; you keep steering meanwhile
 
     def ask(prompt: str) -> str:
         return sess.prompt(prompt) if sess else input(prompt)
@@ -942,7 +943,9 @@ def shell(repo: Repo, first_msg: str = "") -> int:
             if dash.looks_like_id(repo, bare):
                 msg = dash.open_item(repo, bare, safe, print)
             elif slash and verb in ("execute", "exec", "go"):
-                msg = dash.execute(repo, rest.strip() or None, safe, print)
+                msg = dash.start_background(repo, rest.strip() or None)
+            elif slash and verb == "stop":
+                msg = dash.stop_background(repo)
             elif slash and verb == "create" and rest.strip():
                 msg = dash.create(repo, rest.strip(), safe, print)
             elif slash and verb == "plan" and rest.strip():
@@ -964,6 +967,11 @@ def shell(repo: Repo, first_msg: str = "") -> int:
             pass   # argparse already printed usage
         except KeyboardInterrupt:
             print("\ninterrupted")
+        try:    # words typed at a choice that could only take a letter: Daedalus acts on them now
+            more = dash.drain_queued(repo, safe, print, lambda argv: run(ctx, argv, ask=safe))
+            msg = "\n".join(m for m in (msg, more) if m)
+        except Refused as e:
+            print(f"refused: {e}")
         draw(msg or "")
         sys.stdout.flush()
 

@@ -62,15 +62,17 @@ Review `project.md` and set `confirmed: true`, run `daedalus doctor`, then `daed
 `daedalus` opens a dashboard of every open blueprint with a plain status (Planned, In progress, Needs your
 check, Ready to merge ...). From there:
 
-- **Steer it in plain words**, like talking to a project manager. The architect reads what you say with the
-  board in front of it (a small read-only call, about $0.08) and Daedalus does it right away: "approve BP-003
-  & 004", "drop the copies" (undo with "restore"), "BP-001 looks good, merge it", "make BP-004 wait on BP-003",
-  "clean up". Your words are the go-ahead, so there's no confirmation step; the architect does only what you
-  asked and suggests anything else in its reply. "What's next?" walks you through what's waiting on you, a
-  question gets an answer, and new work becomes a `/create`. Slash commands and a bare id skip that call.
+- **Steer it in plain words**, like talking to a project manager. Daedalus itself (a small read-only call on
+  Sonnet, `roles.daedalus`) reads what you say with the board in front of it and does it right away: "approve
+  BP-003 & 004", "drop the copies" (undo with "restore"), "BP-001 looks good, merge it", "give me the
+  questions for BP-002" (a wizard). Your words are the go-ahead; it does only what you asked, then looks at
+  what happened and finishes the job or tells you what's left. Its questions stay in the **For you** block at
+  the bottom until you answer them. Design and code go to the architect: new work becomes a `/create`.
+- **Wizards** take a letter, Enter for the recommended option, or your own words, always.
 - **`/create <idea>`**: the architect proposes blueprints and asks its questions as a choice of options.
   **Enter takes the recommended one**, a letter picks another, or type your own.
-- **`/execute`** runs everything planned, in dependency order, and brings back anything that needs you.
+- **`/execute`** runs everything planned, in dependency order, in the background: keep steering meanwhile, and
+  For you shows when something needs you (`/stop` stops it).
 - **`/patch <tiny fix>`** goes straight to the worker for small, low-risk changes, with no architect call.
 - **`/plan <idea>`** writes or edits a plan document.
 - **Type an id** (`BP-003`) to see why it's where it is and what to do next.

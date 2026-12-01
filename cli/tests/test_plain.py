@@ -28,6 +28,8 @@ def fake(r, answer, text="anything", seen=None):
     done = []
     real = (roles.dispatch, dash.open_item, dash.execute, dash.create)
     def disp(repo, message, board, session=None, out=print, last=""):
+        if message.startswith("(Not the human"):          # its look at the results: nothing more to do
+            return {"reply": "", "actions": [], "asks": [], "session": "s1"}
         if seen is not None:
             seen.append((message, board, session))
         reply, acts = roles.parse_dispatch(answer)
@@ -222,7 +224,92 @@ def test_everything_for_you_comes_together_at_the_end():
     assert "? What Autumn Color values did you settle on?" in box            # the architect's question
     assert f'"approve {a.id}"' in box and f'"approve {c.id}"' in box         # each item waiting, with what to say
     assert b.id not in box.split("Waiting on you")[1]                        # the dropped one isn't waiting
-    assert dash.for_you(r, "") is not None and "architect asks" not in dash.for_you(r, "").renderable.plain
+    assert "What Autumn Color" in dash.for_you(r, "").renderable.plain       # kept until answered
+    assert "What Autumn Color" in dash.board_text(r)                          # and Daedalus knows it asked
+
+
+def test_daedalus_looks_at_what_happened_and_finishes_the_job():
+    r = make_repo()
+    a, = drafts(r, "Leaf Type switch")
+    calls, real = [], (roles.dispatch, roles.finish_drafts, dash.wizard)
+
+    def disp(repo, message, board, session=None, out=print, last=""):
+        calls.append((message, last))
+        if len(calls) == 1:
+            return {"reply": "Approving it.", "actions": [{"do": "approve", "id": a.id, "text": ""}], "asks": [],
+                    "session": "s1"}
+        if len(calls) == 2:      # it sees the refusal and fills the draft in, as "start it" covers
+            return {"reply": "", "actions": [{"do": "finish", "id": a.id, "text": ""}], "asks": [], "session": "s1"}
+        return {"reply": "Filled in; approve it when you've read it.", "actions": [], "asks": [], "session": "s1"}
+    roles.dispatch, dash.wizard = disp, no_wizard
+    roles.finish_drafts = lambda repo, bps, out: None
+    try:
+        msg = dash.plain(r, "start the leaf type switch", lambda p: "", lambda *x: None)
+    finally:
+        roles.dispatch, roles.finish_drafts, dash.wizard = real
+    assert len(calls) == 3 and calls[1][0].startswith("(Not the human") and "✗ approve" in calls[1][1]
+    assert "✗ approve" in msg and "Filled in" in dash.for_you(r, "").renderable.plain
+
+
+def test_answer_walks_every_question_as_a_wizard():
+    r = make_repo()
+    a, = drafts(r, "Leaf Type switch")
+    a.path.write_text(a.path.read_text(encoding="utf-8").replace(
+        "## Open questions", "## Open questions\n\n1. Which default leaf?\n   - A: English (recommended)\n"
+        "   - B: Boston\n2. Keep the old presets?\n", 1), encoding="utf-8")
+    roles.add_asks(r, [f"{a.id}: What tint did you settle on?", "BP-999: unrelated"])
+    shown, replies = [], iter(["", "yes, keep them", "0.4 warm"])
+    real = dash.wizard
+
+    def wiz(title, options, ask, out, body="", custom=None):
+        shown.append((title, body, custom))
+        return real(title, options, lambda p: next(replies), out, body=body, custom=custom)
+    dash.wizard = wiz
+    try:
+        msg = dash.answer_item(r, a.id, lambda p: "", lambda *x: None)
+    finally:
+        dash.wizard = real
+    assert [t for t, _, _ in shown] == [f"Question {i} of 3  ·  {a.dir.name}" for i in (1, 2)] + ["Question 3 of 3"]
+    assert all(c for _, _, c in shown)                                       # always room to type
+    assert "answered: Which default leaf? → A: English" in msg and "→ yes, keep them" in msg and "→ 0.4 warm" in msg
+    from daedalus import questions
+    assert not questions.parse(state.reload(a).text)                         # the blueprint's own are answered
+    assert [q.text for q in roles.open_asks(r)] == ["BP-999: unrelated"]     # only the ones about it
+
+
+def test_answering_later_stops_the_walk():
+    r = make_repo()
+    roles.add_asks(r, ["BP-001: one?", "BP-001: two?"])
+    real = dash.wizard
+    dash.wizard = lambda title, options, ask, out, body="", custom=None: "later"
+    try:
+        msg = dash.answer_item(r, "", lambda p: "", lambda *x: None)
+    finally:
+        dash.wizard = real
+    assert "2 still open" in msg and len(roles.open_asks(r)) == 2
+
+
+def test_typing_at_a_fixed_choice_goes_to_daedalus():
+    dash.QUEUED.clear()
+    pick = dash.wizard("Merge it?", [("A", "Merge and commit", True), ("B", "Not yet", False)],
+                       lambda p: "merge it but leave the docs out", lambda *x: None, custom=None)
+    assert pick == "B" and "leave the docs out" in dash.QUEUED[0] and "Merge it?" in dash.QUEUED[0]
+    dash.QUEUED.clear()
+
+
+def test_background_run_reports_once_when_done():
+    import json
+    r = make_repo()
+    log = r.cache / "background.log"
+    log.write_text("▶ BP-001\nNEEDS YOU: BP-001 is accepted; your visual check comes before the merge\n",
+                   encoding="utf-8")
+    (r.cache / "background.json").write_text(json.dumps(
+        {"pid": 999999, "what": "execute BP-001", "started": 0, "log": str(log), "reported": False}), encoding="utf-8")
+    box = dash.for_you(r, "").renderable.plain
+    assert "execute BP-001 finished" in box and "NEEDS YOU: BP-001 is accepted" in box
+    again = dash.for_you(r, "")
+    assert again is None or "finished" not in again.renderable.plain        # reported once
+    assert dash.start_background(r, None).startswith("nothing can run yet")  # says why instead of starting
 
 
 def test_a_plain_answer_lands_at_the_end_too():

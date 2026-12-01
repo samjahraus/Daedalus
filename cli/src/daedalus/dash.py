@@ -247,7 +247,13 @@ def dashboard(repo: Repo, width: int | None = None):
 
 def wizard(title: str, options: list[tuple[str, str, bool]], ask, out, body: str = "",
            custom: str | None = "or type your own answer") -> str:
-    """Returns the chosen key, or the human's own words. Enter takes the recommended option."""
+    """Returns the chosen key, or the human's own words. Enter takes the recommended option. There's always room
+    to type: where the caller takes free text (`custom`), it gets the words; where it can only act on a choice,
+    the words go to Daedalus once this flow is done, and the wizard takes its last, do-nothing option ("Not now",
+    "Leave it")."""
+    passes_on = custom is None and bool(options)
+    if passes_on:
+        custom = "or tell Daedalus what you'd like instead"
     from rich.console import Group
     from rich.markdown import Markdown
     lines = Text()
@@ -281,6 +287,11 @@ def wizard(title: str, options: list[tuple[str, str, bool]], ask, out, body: str
         if raw.upper() in keys:
             return raw.upper()
         if raw and custom and len(raw) > 1:
+            if passes_on:
+                labels = ", ".join(f"{k}: {l}" for k, l, _ in options)
+                QUEUED.append(f"At the \"{title}\" choice ({labels}) I said: {raw}")
+                out("  noted; Daedalus picks that up when this is done")
+                return options[-1][0]
             return raw
         out("  pick a letter" + (", press Enter for the recommended one" if rec_key else "")
             + (", or type your own answer" if custom else ""))
@@ -753,8 +764,11 @@ def runnable(repo: Repo, b: state.Blueprint, status_of: dict) -> bool:
 
 
 def execute(repo: Repo, bp_id: str | None, ask, out, only: list[str] | None = None) -> str:
-    """Run one blueprint, or everything runnable, until each needs you; ask its questions right here."""
+    """Run one blueprint, or everything runnable, until each needs you; ask its questions right here. From the
+    interactive shell it goes to the background instead, so you keep steering while it runs."""
     import sys
+    if BACKGROUND:
+        return start_background(repo, bp_id if bp_id or not only or len(only) != 1 else only[0])
     interactive = sys.stdin.isatty()
     done = []
     for _ in range(20):
@@ -784,6 +798,85 @@ def execute(repo: Repo, bp_id: str | None, ask, out, only: list[str] | None = No
     if not done:
         return nothing_runs_because(repo, bp_id)
     return "back to the dashboard"
+
+
+def _bg_file(repo: Repo):
+    return repo.cache / "background.json"
+
+
+def start_background(repo: Repo, bp_id: str | None) -> str:
+    """`/execute` from the dashboard: the run goes on in its own process while you keep steering. It never asks
+    you anything (no terminal): whatever needs you stops it, and the For you block says so when it's done."""
+    import json
+    import os
+    import subprocess
+    import sys
+    cur = _bg_read(repo)
+    if cur and live._alive(cur.get("pid")):
+        return f"✗ already running in the background ({cur.get('what')}); it shows here when it's done"
+    status_of = {b.id: b.status for b in state.all_blueprints(repo)}
+    todo = ([state.get(repo, bp_id)] if bp_id else state.all_blueprints(repo))
+    if not any(runnable(repo, b, status_of) or b.status == "accepted" for b in todo):
+        return nothing_runs_because(repo, bp_id)
+    log = repo.cache / "background.log"
+    flags = (subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW) if os.name == "nt" else 0
+    with log.open("w", encoding="utf-8") as fh:
+        p = subprocess.Popen([sys.executable, "-m", "daedalus", "execute"] + ([bp_id] if bp_id else []),
+                             cwd=repo.top, stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT,
+                             env={**os.environ, "PYTHONIOENCODING": "utf-8", "COLUMNS": "110"},
+                             creationflags=flags, start_new_session=os.name != "nt")
+    what = f"execute {bp_id}" if bp_id else "execute (everything planned)"
+    _bg_file(repo).write_text(json.dumps({"pid": p.pid, "what": what, "started": time.time(), "log": str(log),
+                                          "reported": False}), encoding="utf-8")
+    return f"✓ {what} running in the background; keep going, it shows here when it needs you (\"stop\" stops it)"
+
+
+def _bg_read(repo: Repo) -> dict:
+    import json
+    try:
+        return json.loads(_bg_file(repo).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def background_status(repo: Repo) -> str:
+    cur = _bg_read(repo)
+    if not cur or not live._alive(cur.get("pid")):
+        return ""
+    run = running_bp(repo)
+    return f"{cur['what']}, {ui.clock(time.time() - cur['started'])}" + (f"; now {run} {_loop_phase(repo)}" if run else "")
+
+
+def background_report(repo: Repo) -> str:
+    """Once, after a background run ends: what it said needs you or stopped, from its log."""
+    import json
+    cur = _bg_read(repo)
+    if not cur or cur.get("reported") or live._alive(cur.get("pid")):
+        return ""
+    cur["reported"] = True
+    _bg_file(repo).write_text(json.dumps(cur), encoding="utf-8")
+    try:
+        text = Path(cur["log"]).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return f"{cur['what']} finished"
+    keep = [l.strip() for l in text.splitlines()
+            if re.match(r"\s*(NEEDS YOU|STOPPED|refused|nothing can run|BP-\d+: |Traceback|\w*Error)", l)]
+    took = ui.clock(time.time() - cur["started"])
+    return f"{cur['what']} finished ({took})" + ("".join(f"\n  {l[:200]}" for l in keep[-8:]) if keep else "")
+
+
+def stop_background(repo: Repo) -> str:
+    import os
+    import subprocess
+    cur = _bg_read(repo)
+    if not cur or not live._alive(cur.get("pid")):
+        return "nothing is running in the background"
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(cur["pid"])], capture_output=True)
+    else:
+        import signal
+        os.killpg(cur["pid"], signal.SIGTERM)
+    return f"✓ stopped {cur['what']}; what it was working on stays in progress (/execute picks it up)"
 
 
 def nothing_runs_because(repo: Repo, bp_id: str | None = None) -> str:
@@ -895,6 +988,13 @@ def board_text(repo: Repo) -> str:
         lines.append(f"- done: {', '.join(done[-12:])}")
     wait = waiting_on_you(repo)
     lines.append(f"\nWaiting on the human: {', '.join(wait) if wait else 'nothing'}")
+    asks = roles.open_asks(repo)
+    if asks:
+        lines.append("Your open questions to the human (asks.md, not yet answered):")
+        lines += [f"  {q.number}. {q.text}" for q in asks]
+    bg = background_status(repo)
+    if bg:
+        lines.append(f"Running in the background: {bg}")
     return "\n".join(lines) or "(nothing open)"
 
 
@@ -923,6 +1023,16 @@ def _known(repo: Repo, ident: str) -> bool:
 
 
 _TURN: dict[str, dict] = {}
+BACKGROUND = False          # set by the interactive shell: /execute runs in its own process while you keep going
+QUEUED: list[str] = []      # words typed at a choice that could only take a letter; Daedalus reads them next
+
+
+def drain_queued(repo: Repo, ask, out, command=None) -> str:
+    """Hand anything the human typed at a fixed-choice wizard to Daedalus, now that flow is over."""
+    msgs = []
+    while QUEUED:
+        msgs.append(plain(repo, QUEUED.pop(0), ask, out, command))
+    return "\n".join(m for m in msgs if m)
 
 
 def next_step(repo: Repo, b: state.Blueprint, d: dict) -> str:
@@ -932,7 +1042,7 @@ def next_step(repo: Repo, b: state.Blueprint, d: dict) -> str:
         return f"\"drop {i}\""
     if label == "Needs answers":
         q = questions.parse(b.text)
-        return (f"answers: {q[0].text}" + (f" (+{len(q) - 1} more)" if len(q) > 1 else "") + f"  → type {i}") if q \
+        return (f"{q[0].text}" + (f" (+{len(q) - 1} more)" if len(q) > 1 else "") + f"  → \"answer {i}\"") if q \
             else f"type {i}"
     if label == "Draft":
         return f"\"finish {i}\" or \"drop {i}\"" if d["why"].startswith("incomplete") else f"\"approve {i}\""
@@ -957,17 +1067,26 @@ def for_you(repo: Repo, msg: str = "") -> "Panel | None":
             body.append("\n")
         body.append(title + "\n", style="bold dim")
 
+    finished = background_report(repo)
+    if finished:
+        section("Background run")
+        body.append(finished + "\n")
+    running = background_status(repo)
+    if running:
+        section("Running in the background")
+        body.append(f"  {running}  (Enter refreshes; \"stop\" stops it)\n", style="cyan")
     if msg and msg.strip():
         section("Done")
         for line in msg.strip().splitlines():
             body.append(line + "\n", style="red" if line.lstrip().startswith("✗") else "")
     if turn.get("reply"):
-        section("Architect")
+        section("Daedalus")
         body.append(turn["reply"].strip() + "\n")
-    if turn.get("asks"):
-        section("The architect asks")
-        for q in turn["asks"]:
-            body.append(f"  ? {q}\n", style="yellow")
+    asks = roles.open_asks(repo)
+    if asks:
+        section("Daedalus asks  (say \"answer\" to go through them, or just tell it)")
+        for q in asks:
+            body.append(f"  ? {q.text}\n", style="yellow")
     bps = state.all_blueprints(repo)
     status_of = {x.id: x.status for x in bps}
     run = running_bp(repo)
@@ -978,8 +1097,8 @@ def for_you(repo: Repo, msg: str = "") -> "Panel | None":
             continue
         q = questions.parse(text)
         if q:
-            waiting.append((p.stem, intake_title(text), "Needs answers", f"answers: {q[0].text}"
-                            + (f" (+{len(q) - 1} more)" if len(q) > 1 else "") + f"  → type {p.stem}"))
+            waiting.append((p.stem, intake_title(text), "Needs answers", f"{q[0].text}"
+                            + (f" (+{len(q) - 1} more)" if len(q) > 1 else "") + f"  → \"answer {p.stem}\""))
         elif meta.get("status") == "approved":
             waiting.append((p.stem, intake_title(text), "Ready to draft", f"type {p.stem}"))
     for b in bps:
@@ -1010,26 +1129,91 @@ def plain(repo: Repo, text: str, ask, out, command=None) -> str:
     go-ahead); a wizard comes up only where something is genuinely undecided (open questions, mixed files at a
     merge, stepping up a model). `command(argv)` runs a CLI command (push)."""
     key = str(repo.top)
-    with ui.console.status("[dim]architect is reading that…[/dim]"):
-        r = roles.dispatch(repo, text, board_text(repo), _DISPATCH.get(key), lambda *a: None,
-                           _DISPATCH.get(key + "#last", ""))
-    if r["session"]:
-        _DISPATCH[key] = r["session"]
-    if r["reply"] and r["actions"]:
-        ui.console.print(Text(r["reply"]))      # what it's about to do, while it does it
-    # the end-of-turn block repeats what needs the human: its questions, and its answer when that's all it gave
-    _TURN[key] = {"reply": "" if r["actions"] else r["reply"], "asks": r.get("asks") or []}
-    msgs = []
-    # quick things first, long runs last: "start 002 and show me 003" shows 003 before the worker takes minutes
-    for a in sorted(r["actions"], key=lambda a: a["do"] == "execute"):
-        try:
-            m = do_action(repo, a, ask, out, command)
-        except Refused as e:
-            m = f"✗ {a['do']} {a['id']}: {e}".replace("  ", " ")
-        if m:
-            msgs.append(m)
-    _DISPATCH[key + "#last"] = "\n".join(msgs) or "(no actions)"
+    msgs, replies = [], []
+    message, last = text, _DISPATCH.get(key + "#last", "")
+    for rnd in range(1 + REACT_ROUNDS):
+        with ui.console.status("[dim]Daedalus is " + ("reading that…" if rnd == 0 else "looking at what happened…")
+                               + "[/dim]"):
+            r = roles.dispatch(repo, message, board_text(repo), _DISPATCH.get(key), lambda *a: None, last)
+        if r["session"]:
+            _DISPATCH[key] = r["session"]
+        roles.add_asks(repo, r.get("asks") or [])          # kept until answered; For you shows them
+        if r["reply"] and r["actions"]:
+            ui.console.print(Text(r["reply"]))              # what it's about to do, while it does it
+        elif r["reply"]:
+            replies.append(r["reply"])                       # an answer, or what's left: the For you block shows it
+        done = []
+        # quick things first, long runs last: "start 002 and show me 003" shows 003 before the worker takes minutes
+        for a in sorted(r["actions"], key=lambda a: a["do"] == "execute"):
+            try:
+                m = do_action(repo, a, ask, out, command)
+            except Refused as e:
+                m = f"✗ {a['do']} {a['id']}: {e}".replace("  ", " ")
+            if m:
+                done.append(m)
+        msgs += done
+        last = "\n".join(done) or "(no actions)"
+        if not r["actions"] or not NEEDS_A_LOOK.search(last):
+            break
+        # something was refused, stopped or answered: Daedalus sees the results and finishes the job or says
+        # plainly what's left, instead of leaving the human to work out the next thing to type
+        message = ("(Not the human: this is Daedalus checking its own work.) Above is what your actions did. If "
+                   "something was refused or stopped and the human's request still covers a next step, do it. If "
+                   "the human answered questions, act on the answers the way the request needs (record them with "
+                   "`change`, or carry on). Otherwise say plainly what's left, and put anything you need from them "
+                   "in \"ask\". No actions if it's done.")
+    _DISPATCH[key + "#last"] = last
+    _TURN[key] = {"reply": "\n\n".join(replies)}
     return "\n".join(msgs)       # the shell prints these under the redrawn board, right above the prompt
+
+
+REACT_ROUNDS = 2
+NEEDS_A_LOOK = re.compile(r"✗|NEEDS YOU|STOPPED|nothing can run|^answered", re.I | re.M)
+
+
+def answer_item(repo: Repo, ident: str, ask, out) -> str:
+    """`answer <id>`: every open question about an item, one wizard after another: its own (blueprint, intake,
+    plan), a blocked worker's, and Daedalus's about it. No id: everything open. Returns the answers, which
+    Daedalus then acts on."""
+    ident = ident.strip().upper()
+    files = []
+    if ident:
+        if ident.startswith(("BP-", "SP-")):
+            b = state.get(repo, ident)
+            files.append((b.path, "Open questions"))
+            if (b.dir / "worklog.md").is_file():
+                files.append((b.dir / "worklog.md", "Blocked"))
+        else:
+            p = next((repo.root / "work").glob(f"{ident}*.md"), None) or (repo.root / "plans" / f"{ident.lower()}.md")
+            if p and p.is_file():
+                files.append((p, "Open questions"))
+    else:
+        for b in state.all_blueprints(repo):
+            if b.status not in ("merged", "abandoned"):
+                files.append((b.path, "Open questions"))
+        files += [(p, "Open questions") for p in sorted((repo.root / "work").glob("INTAKE-*.md"))]
+    asks_path = repo.root / roles.ASKS
+    walk = [(p, h, q) for p, h in files if p.is_file()
+            for q in questions.parse(p.read_text(encoding="utf-8"), h)]
+    walk += [(asks_path, "Open questions", q) for q in roles.open_asks(repo, ident)]
+    if not walk:
+        return f"no open questions{' for ' + ident if ident else ''}"
+    answered = []
+    for n, (path, heading, q) in enumerate(walk, 1):
+        label = path.parent.name if path.name in ("blueprint.md", "worklog.md") else path.stem
+        opts = [(o.key, o.label, o.recommended) for o in q.options]
+        pick = wizard(f"Question {n} of {len(walk)}" + (f"  ·  {label}" if label != "asks" else ""), opts, ask, out,
+                      body=q.text, custom="or type your answer  ·  \"later\" stops here")
+        if pick.strip().lower() in ("later", "skip", "stop"):
+            break
+        reply = next((f"{o.key}: {o.label}" for o in q.options if o.key == pick), pick)
+        questions.answer(path, q, reply, heading)
+        if heading == "Blocked" and not questions.parse(path.read_text(encoding="utf-8"), "Blocked"):
+            questions.resolve_blocked(path)
+        answered.append(f"answered: {q.text} → {reply}")
+    left = len(walk) - len(answered)
+    again = f"answer {ident}" if ident else "answer"
+    return "\n".join(answered) + (f"\n{left} still open (\"{again}\" picks them up)" if left else "")
 
 
 def do_action(repo: Repo, a: dict, ask, out, command=None) -> str:
@@ -1128,13 +1312,19 @@ def do_action(repo: Repo, a: dict, ask, out, command=None) -> str:
         errs = state.validate(state.reload(b))
         return f"✗ {b.id} still incomplete: {errs[0]}" if errs else f"✓ {b.id} filled in"
     if do == "execute":
+        if BACKGROUND:      # the shell keeps going while it runs
+            return start_background(repo, ident or None)
         return execute(repo, ident or None, ask, out)
+    if do == "stop":
+        return stop_background(repo)
     if do == "create" and arg:
         return create(repo, arg, ask, out)
     if do == "patch" and arg:
         return patch(repo, arg, ask, out)
     if do == "plan" and arg:
         return plan(repo, arg, ask, out)
+    if do == "answer":
+        return answer_item(repo, ident, ask, out)
     if do == "ask_reviewer" and ident:
         return btw(repo, f"{ident} {arg or 'What should I know about this one?'}", ask, out)
     if do == "cleanup":

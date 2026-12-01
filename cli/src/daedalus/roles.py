@@ -1305,8 +1305,10 @@ DISPATCH_ACTIONS = """Done straight away (only when the human's words ask for it
   "the leaves are too red on BP-001" is a fail with that note).
 - merge <id> [push]: commit only that blueprint's files; put "push" in text when they say to push too.
 - requeue <id>: a stopped blueprint back in line, unchanged.
-- execute <id or empty>: run one blueprint, or everything planned. Put it after the approves and merges it
-  depends on (a blueprint waiting on another's merge runs only once that one is merged).
+- execute <id or empty>: run one blueprint, or everything planned, in the background (the human keeps talking to
+  you meanwhile). Put it after the approves and merges it depends on (a blueprint waiting on another's merge
+  runs only once that one is merged). Only one background run at a time.
+- stop: stop the background run.
 - cleanup: delete merged branches, stale worktree records and old run caches.
 - push: push the current branch.
 Walk-throughs and new work:
@@ -1317,28 +1319,83 @@ Walk-throughs and new work:
   terms. Never for work that already has a blueprint: change or open that instead.
 - patch <request>: a tiny low-risk change, straight to the worker.
 - plan <request>: start or change a plan document.
-- ask_reviewer <id> <question>: why the reviewer of a reviewed blueprint did something."""
+- ask_reviewer <id> <question>: why the reviewer of a reviewed blueprint did something.
+- answer <id or empty>: walk the human through an item's open questions as a wizard (its own questions, a blocked
+  worker's, and yours about it); empty walks every open one. For "give me the questions for BP-002"."""
+
+STEER_DEFAULT = {"cli": "claude", "model": "sonnet", "effort": "low"}
+
+
+def steer_cfg(repo: Repo) -> dict:
+    """Daedalus itself, the steerer: `roles.daedalus` in config (default Sonnet, low effort). Reading plain words
+    against the board needs to know Daedalus well, not to design, so it doesn't run on the architect's model.
+    Read-only, a small step cap."""
+    cfg = dict(STEER_DEFAULT)
+    cfg.update({k: v for k, v in repo.role("daedalus").items() if v is not None})
+    cfg["tools"] = cfg["allowed_tools"] = CHAT_TOOLS
+    cfg["max_steps"] = DISPATCH_STEPS
+    cfg["_prints_reply"] = True        # dash.plain prints the reply; the run panel shouldn't quote it too
+    return cfg
+
+
+def _manual(repo: Repo, name: str) -> str:
+    """A file of the drop-in core: the project's copy, or the one shipped with Daedalus when it hasn't got it."""
+    for p in (repo.root / name, Path(__file__).resolve().parents[3] / "core" / ".daedalus" / name):
+        if p.is_file():
+            return p.read_text(encoding="utf-8")
+    return ""
+
+
+ASKS = "asks.md"
+
+
+def add_asks(repo: Repo, asks: list[str]) -> list[str]:
+    """Keep Daedalus's questions for the human in `.daedalus/asks.md` until they're answered (shown in For you,
+    answered with `answer`). An ask about one item starts with its id ("BP-002: ..."). Returns the new ones."""
+    from . import questions
+    path = repo.root / ASKS
+    if not path.is_file():
+        path.write_text("# Questions for you\n\nDaedalus keeps what it needs you to answer here until you do.\n\n"
+                        "## Open questions\n\n## Decisions\n\n", encoding="utf-8")
+    text = path.read_text(encoding="utf-8")
+    have = {q.text.strip().lower() for q in questions.parse(text)}
+    new = [a.strip() for a in asks if a.strip() and a.strip().lower() not in have]
+    if not new:
+        return []
+    n = max([q.number for q in questions.parse(text)] or [0])
+    lines = "".join(f"{n + i}. {a}\n" for i, a in enumerate(new, 1))
+    text = re.sub(r"(?m)^## Open questions[ \t]*\r?\n(?:\s*None\.\s*\n)?", lambda m: "## Open questions\n\n", text, 1)
+    span = re.search(r"(?m)^## Open questions[ \t]*\r?\n", text)
+    nxt = re.search(r"(?m)^##\s+", text[span.end():])
+    at = span.end() + (nxt.start() if nxt else len(text) - span.end())
+    body = text[span.end():at].rstrip("\n")
+    text = text[:span.end()] + (body + "\n" if body.strip() else "\n") + lines + "\n" + text[at:]
+    path.write_text(re.sub(r"\n{3,}", "\n\n", text), encoding="utf-8")
+    return new
+
+
+def open_asks(repo: Repo, ident: str = "") -> list:
+    from . import questions
+    path = repo.root / ASKS
+    qs = questions.parse(path.read_text(encoding="utf-8")) if path.is_file() else []
+    return [q for q in qs if not ident or q.text.upper().startswith(ident.upper())]
 
 
 def dispatch(repo: Repo, message: str, board: str, session: str | None = None, out=print,
              last: str = "") -> dict:
-    """Plain words from the shell. The architect reads them with the board in front of it and answers: a short
-    reply (the answer itself when it's a question) and the actions Daedalus should take, in order. Read-only,
-    a small step cap, `routing.architect.dispatch` (low effort on the architect's model when unset). Follow-ups
-    resume the same session with the fresh board. Returns {"reply", "actions": [{"do", "id", "text"}], "session"}."""
-    cfg = architect_cfg(repo, None, "dispatch")
-    if cfg.get("_tier") != "dispatch":
-        cfg["effort"] = "low"
-    cfg["tools"] = cfg["allowed_tools"] = CHAT_TOOLS
-    cfg["max_steps"] = DISPATCH_STEPS
-    cfg["_prints_reply"] = True        # dash.plain prints the reply; the run panel shouldn't quote it too
-    rules =(f"Answer with a short reply to the human (one to four sentences: the answer itself if they asked a "
+    """Plain words from the shell. Daedalus (the steerer, `steer_cfg`) reads them with the board in front of it
+    and answers: a short reply (the answer itself when it's a question), the actions to take in order, and its
+    questions for the human. Follow-ups, and its look at what its actions did, resume the same session with the
+    fresh board. Returns {"reply", "actions": [{"do", "id", "text"}], "asks", "session"}."""
+    cfg = steer_cfg(repo)
+    rules = (f"Answer with a short reply to the human in plain text, no markdown (one to four sentences: the answer itself if they asked a "
              f"question, otherwise what you're doing; mention anything you'd suggest but weren't asked to do), then "
              f"one fenced ```json block, the last thing in your message, shaped "
              f"{{\"actions\": [{{\"do\": \"approve\", \"id\": \"BP-001\", \"text\": \"\"}}], \"ask\": []}}. Put "
-             f"every question you need the human to answer in \"ask\", one short self-contained question each "
-             f"(\"What Autumn Color values did you settle on for BP-001?\"); they're shown together at the end of the "
-             f"turn, so don't rely on the reply for them. Actions, "
+             f"every question you need the human to answer in \"ask\", one short self-contained question each, "
+             f"starting with the id it's about (\"BP-001: What Autumn Color values did you settle on?\"); they're "
+             f"kept and shown until answered, so don't rely on the reply for them, and don't re-ask one that's "
+             f"already open. Actions, "
              f"in the order the human wants them:\n{DISPATCH_ACTIONS}\n\nThe human's own words are the go-ahead: "
              f"do what they ask without asking back, and when they ask for an outcome (\"finish 001 and start the "
              f"rest\"), send every step it takes, in order (finish BP-001, approve the drafts, then execute), "
@@ -1354,18 +1411,20 @@ def dispatch(repo: Repo, message: str, board: str, session: str | None = None, o
                                  + f"The board now:\n\n{board}\n\nThe human says: \"{message.strip()}\"\n\n"
                                  f"Same rules: a short reply, then the ```json actions block. Don't repeat an "
                                  f"action that already happened unless they ask again.")
-    pack = packs.Pack("architect")
+    pack = packs.Pack("daedalus")
+    pack.add(1, "who you are (roles/daedalus.md)", _manual(repo, "roles/daedalus.md"))
+    pack.add(1, "how Daedalus works (DAEDALUS.md)", _manual(repo, "DAEDALUS.md"))
     pack.add(2, "project.md", (repo.root / "project.md").read_text(encoding="utf-8")
              if (repo.root / "project.md").is_file() else "(none)")
     pack.add(5, "the board (everything open, as the dashboard shows it)", board)
     pack_path = packs.write(repo, pack, "repo-dispatch", True)
-    prompt = (f"You are the Daedalus architect at the dashboard, acting as the human's project manager: they steer "
-              f"in plain words (approve this, drop those, what's next, build that) and you turn it into actions "
-              f"Daedalus carries out. Read the context pack at {rel(repo, pack_path)} "
-              f"in full. The human says: \"{message.strip()}\"\n\n{rules}")
-    res = _call(repo, "architect", cfg, prompt, pack_path, False, None, False, out)
+    prompt = (f"You are Daedalus, the tool itself, at the dashboard: the human steers you in plain words (approve "
+              f"this, drop those, what's next, build that) and you turn it into actions. Read the context pack at "
+              f"{rel(repo, pack_path)} in full. The human says: \"{message.strip()}\"\n\n{rules}")
+    res = _call(repo, "daedalus", cfg, prompt, pack_path, False, None, False, out)
     text = (res.last_message if res else "") or ""
     reply, actions = parse_dispatch(text)
+    reply = re.sub(r"\*\*(.+?)\*\*", r"\1", reply)       # a terminal shows markdown bold as raw asterisks
     return {"reply": reply, "actions": actions, "asks": parse_asks(text),
             "session": res.run.session if res and res.run else None}
 
