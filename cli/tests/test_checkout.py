@@ -43,6 +43,20 @@ def test_other_open_blueprints_files_are_theirs():
     assert "b.py" in own_b and "a.py" not in own_b
 
 
+def test_files_already_changed_at_the_start_are_not_its_work():
+    """IvyFlow BP-010: 100 untracked art files made before the run were counted as the worker's, out of scope."""
+    r = repo_with_wip()
+    (r.top / "art").mkdir()
+    (r.top / "art" / "shape.png").write_bytes(b"made by another tool")
+    (r.top / "art" / "touched.png").write_bytes(b"before")
+    b = start(r, roles.patch_blueprint(r, "A change"))
+    (r.top / "art" / "touched.png").write_bytes(b"the worker changed it")
+    (r.top / "new.py").write_text("n = 1\n", encoding="utf-8")
+    own, _ = checks.own_files(r, state.reload(b), checks.diff_base(r, b))
+    assert "art/shape.png" not in own                  # there before, unchanged: not its work
+    assert "art/touched.png" in own and "new.py" in own
+
+
 def test_one_blueprint_at_a_time_in_one_checkout():
     r = repo_with_wip()
     a = start(r, roles.patch_blueprint(r, "First"))

@@ -72,7 +72,9 @@ def test_gates_split_review_and_merge():
     b = bp_with(r, ["visual"])
     assert "capture" in state.required_tiers(r, b)
     assert "visual" not in state.required_tiers(r, b, "review") and "capture" in state.required_tiers(r, b, "review")
-    assert state.required_tiers(r, b, "merge") == ["visual"]
+    assert state.required_tiers(r, b, "merge") == []            # feature flow: one look at the built feature
+    r.config["flow"] = "blueprint"
+    assert state.required_tiers(r, b, "merge") == ["visual"]    # the per-blueprint gate
     plain = bp_with(r, [])
     assert "capture" not in state.required_tiers(r, plain)
 
@@ -86,6 +88,7 @@ def test_capture_tier_collects_images():
 
 def test_merge_waits_for_your_check_after_review():
     r = make_repo()
+    r.config["flow"] = "blueprint"          # the per-blueprint gate (the feature flow looks once at the end)
     b = bp_with(r, ["visual"])
     log = b.log
     for to in ("approved", "in_progress", "implemented", "in_review", "accepted"):

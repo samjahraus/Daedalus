@@ -18,7 +18,9 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from . import live, loop, questions, roles, state, ui, verify
+from rich.markdown import Markdown
+
+from . import feature, live, loop, questions, roles, state, ui, verify
 from .repo import Refused, Repo, read_doc, section, set_field, strip_comments
 
 ID_RE = re.compile(r"^(BP|INTAKE)-\d+$", re.I)
@@ -82,6 +84,9 @@ def describe(repo: Repo, b: state.Blueprint, status_of: dict, running: str | Non
         if human:
             return _d("Needs your check", "bold yellow", f"accepted by the reviewer; your {' and '.join(human)} "
                       f"check, then merge", "needs")
+        if feature.on(repo):     # the run commits it locally and goes on; nothing for you to do
+            return _d("Accepted", "bright_blue", "the reviewer accepted it; committed locally when the run goes on "
+                      "(/execute)", "ready")
         return _d("Ready to merge", "bold green", "the reviewer accepted it", "needs")
     if st == "merged":
         return _d("Done", "dim green", "merged", "done")
@@ -565,7 +570,11 @@ def _summary(b: state.Blueprint, repo: Repo | None = None) -> str:
     acs = [l.strip()[6:].strip() for l in section(b.text, "Acceptance criteria").splitlines()
            if l.strip().startswith("- [")]
     risk = b.risk + (" (visual)" if "visual" in b.tags else "") + (" (patch lane)" if b.is_patch else "")
-    lines = [f"risk {risk}  ·  touches {', '.join(b.lst('nav')) or '-'}  ·  checks {', '.join(b.lst('verify')) or '-'}"]
+    checks = ["fast"] + state.required_tiers(repo, b, "review") + state.required_tiers(repo, b, "final") \
+        + state.required_tiers(repo, b, "merge")
+    if feature.on(repo) and "visual" in b.tags:
+        checks.append("your look at the built feature")
+    lines = [f"risk {risk}  ·  touches {', '.join(b.lst('nav')) or '-'}  ·  checks {', '.join(dict.fromkeys(checks))}"]
     if repo:
         lines.append("runs on: " + roles.route_summary(repo, b))
     if acs:
@@ -581,13 +590,23 @@ def _norm_title(t) -> str:
     return " ".join(re.findall(r"[a-z0-9]+", t.lower()))
 
 
+def _goal(b: state.Blueprint) -> str:
+    return _norm_title(strip_comments(section(b.text, "Goal")))
+
+
 def duplicate_of(repo: Repo, b: state.Blueprint) -> state.Blueprint | None:
-    """An older blueprint, not dropped, with the same title: this one is a copy of it."""
+    """An older blueprint, not dropped, with the same title and the same Goal: this one is a copy of it.
+    A title alone isn't enough: an architect can give sibling blueprints one title ("Tighten the guide") with
+    different goals, and those must all run."""
     mine = _norm_title(b.meta.get("title"))
     if not mine or any(e.get("type") == "not_a_copy" for e in b.events()):
         return None
+    goal = _goal(b)
     for o in state.all_blueprints(repo):
         if o.id < b.id and o.status != "abandoned" and _norm_title(o.meta.get("title")) == mine:
+            theirs = _goal(o)
+            if goal and theirs and goal != theirs:
+                continue
             return o
     return None
 
@@ -750,6 +769,9 @@ def checkout_holder(repo: Repo, b: state.Blueprint, status_of: dict) -> str | No
 
 
 def runnable(repo: Repo, b: state.Blueprint, status_of: dict) -> bool:
+    if b.status == "accepted" and not b.hand_edited:
+        # the run still has work on it: commit it locally (feature flow), or its slow final tiers
+        return feature.on(repo) or bool(state.pending_tiers(repo, b, repo.code_id(), "final"))
     if b.hand_edited or b.status not in ("approved", "in_progress", "changes_requested", "implemented", "in_review"):
         return False
     if roles.step_up_pending(repo, b):
@@ -769,7 +791,9 @@ def execute(repo: Repo, bp_id: str | None, ask, out, only: list[str] | None = No
     import sys
     if BACKGROUND:
         return start_background(repo, bp_id if bp_id or not only or len(only) != 1 else only[0])
-    interactive = sys.stdin.isatty()
+    import os
+    # a background run has nobody to ask (and on Windows its empty stdin still claims to be a terminal)
+    interactive = ui.stdin_is_terminal() and not os.environ.get("DAEDALUS_BACKGROUND")
     done = []
     for _ in range(20):
         bps = state.all_blueprints(repo)
@@ -786,11 +810,14 @@ def execute(repo: Repo, bp_id: str | None, ask, out, only: list[str] | None = No
         result = loop.run(repo, b.id, out)
         out(result)
         if result.startswith("NEEDS YOU") and interactive:
-            msg = open_blueprint(repo, state.get(repo, b.id), ask, out, during_execute=True)
+            ob = state.get(repo, b.id)
+            msg = open_blueprint(repo, ob, ask, out, during_execute=True)
             if msg:
                 out(msg)
             nb = state.get(repo, b.id)
-            if runnable(repo, nb, {x.id: x.status for x in state.all_blueprints(repo)}):
+            # go round again only if your answer moved it: otherwise the same stop comes straight back
+            moved = len(nb.events()) != len(ob.events()) or nb.status != ob.status
+            if moved and runnable(repo, nb, {x.id: x.status for x in state.all_blueprints(repo)}):
                 continue
         done.append(b.id)
         if bp_id:
@@ -804,7 +831,22 @@ def _bg_file(repo: Repo):
     return repo.cache / "background.json"
 
 
-def start_background(repo: Repo, bp_id: str | None) -> str:
+def project_check(repo: Repo, tier: str, out) -> str:
+    """A verify tier on the whole project when the human asks (the strict package before a release): in the
+    background from the shell, right here otherwise."""
+    tier = (tier or "package").strip().lower()
+    try:
+        repo.tier_steps(tier)
+    except Refused as e:
+        return f"✗ {tier} check: {e}"
+    if BACKGROUND:
+        return start_background(repo, None, argv=["verify", tier], what=f"project {tier} check")
+    res = verify.run_tier(repo, tier)
+    return f"{'✓' if res.passed else '✗'} project {tier} check {'passed' if res.passed else 'FAILED'} " \
+           f"({ui.clock(res.seconds)}; summary: {res.summary or res.log})"
+
+
+def start_background(repo: Repo, bp_id: str | None, argv: list[str] | None = None, what: str | None = None) -> str:
     """`/execute` from the dashboard: the run goes on in its own process while you keep steering. It never asks
     you anything (no terminal): whatever needs you stops it, and the For you block says so when it's done."""
     import json
@@ -814,18 +856,21 @@ def start_background(repo: Repo, bp_id: str | None) -> str:
     cur = _bg_read(repo)
     if cur and live._alive(cur.get("pid")):
         return f"✗ already running in the background ({cur.get('what')}); it shows here when it's done"
-    status_of = {b.id: b.status for b in state.all_blueprints(repo)}
-    todo = ([state.get(repo, bp_id)] if bp_id else state.all_blueprints(repo))
-    if not any(runnable(repo, b, status_of) or b.status == "accepted" for b in todo):
-        return nothing_runs_because(repo, bp_id)
+    if argv is None:
+        status_of = {b.id: b.status for b in state.all_blueprints(repo)}
+        todo = ([state.get(repo, bp_id)] if bp_id else state.all_blueprints(repo))
+        if not any(runnable(repo, b, status_of) or b.status == "accepted" for b in todo):
+            return nothing_runs_because(repo, bp_id)
+        argv = ["execute"] + ([bp_id] if bp_id else [])
     log = repo.cache / "background.log"
     flags = (subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW) if os.name == "nt" else 0
     with log.open("w", encoding="utf-8") as fh:
-        p = subprocess.Popen([sys.executable, "-m", "daedalus", "execute"] + ([bp_id] if bp_id else []),
+        p = subprocess.Popen([sys.executable, "-m", "daedalus"] + argv,
                              cwd=repo.top, stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT,
-                             env={**os.environ, "PYTHONIOENCODING": "utf-8", "COLUMNS": "110"},
+                             env={**os.environ, "PYTHONIOENCODING": "utf-8", "COLUMNS": "110",
+                                  "DAEDALUS_BACKGROUND": "1"},
                              creationflags=flags, start_new_session=os.name != "nt")
-    what = f"execute {bp_id}" if bp_id else "execute (everything planned)"
+    what = what or (f"execute {bp_id}" if bp_id else "execute (everything planned)")
     _bg_file(repo).write_text(json.dumps({"pid": p.pid, "what": what, "started": time.time(), "log": str(log),
                                           "reported": False}), encoding="utf-8")
     return f"✓ {what} running in the background; keep going, it shows here when it needs you (\"stop\" stops it)"
@@ -860,7 +905,7 @@ def background_report(repo: Repo) -> str:
     except OSError:
         return f"{cur['what']} finished"
     keep = [l.strip() for l in text.splitlines()
-            if re.match(r"\s*(NEEDS YOU|STOPPED|refused|nothing can run|BP-\d+: |Traceback|\w*Error)", l)]
+            if re.match(r"\s*(NEEDS YOU|STOPPED|refused|nothing can run|BP-\d+: |project \w+: |Traceback|\w*Error)", l)]
     took = ui.clock(time.time() - cur["started"])
     return f"{cur['what']} finished ({took})" + ("".join(f"\n  {l[:200]}" for l in keep[-8:]) if keep else "")
 
@@ -986,8 +1031,16 @@ def board_text(repo: Repo) -> str:
     done = [b.id for b in bps if b.status in ("merged", "abandoned")]
     if done:
         lines.append(f"- done: {', '.join(done[-12:])}")
-    wait = waiting_on_you(repo)
-    lines.append(f"\nWaiting on the human: {', '.join(wait) if wait else 'nothing'}")
+    for unit in dict.fromkeys(feature.unit_of(b) for b in bps if b.status not in ("merged", "abandoned")):
+        if unit.startswith("EP-"):
+            lines.append(f"- feature {unit} \"{feature.title(repo, unit)}\": "
+                         + ", ".join(f"{b.id} {b.status}" for b in feature.members(repo, unit)))
+    looks = feature.awaiting_look(repo)
+    if looks:
+        lines.append(f"- built and waiting for the human's look: {', '.join(looks)}")
+    wait = looks + waiting_on_you(repo)
+    lines.append(f"\nFlow: {'feature' if feature.on(repo) else 'blueprint'}")
+    lines.append(f"Waiting on the human: {', '.join(wait) if wait else 'nothing'}")
     asks = roles.open_asks(repo)
     if asks:
         lines.append("Your open questions to the human (asks.md, not yet answered):")
@@ -1015,6 +1068,8 @@ def waiting_on_you(repo: Repo) -> list[str]:
 def _known(repo: Repo, ident: str) -> bool:
     if not ident:
         return False
+    if ident.startswith("EP-"):
+        return feature.epic_dir(repo, ident) is not None
     if any(b.id == ident for b in state.all_blueprints(repo)):
         return True
     work = repo.root / "work"
@@ -1045,7 +1100,12 @@ def next_step(repo: Repo, b: state.Blueprint, d: dict) -> str:
         return (f"{q[0].text}" + (f" (+{len(q) - 1} more)" if len(q) > 1 else "") + f"  → \"answer {i}\"") if q \
             else f"type {i}"
     if label == "Draft":
-        return f"\"finish {i}\" or \"drop {i}\"" if d["why"].startswith("incomplete") else f"\"approve {i}\""
+        if d["why"].startswith("incomplete"):
+            return f"\"finish {i}\" or \"drop {i}\""
+        unit = feature.unit_of(b)
+        if feature.on(repo) and unit != b.id:
+            return f"look it over (\"show {unit}\"), then any yes approves {unit} and runs it"
+        return f"\"approve {i}\""
     if label == "Needs your check":
         return f"look at it, then \"{i} looks good\" or say what's wrong"
     if label == "Ready to merge":
@@ -1101,6 +1161,9 @@ def for_you(repo: Repo, msg: str = "") -> "Panel | None":
                             + (f" (+{len(q) - 1} more)" if len(q) > 1 else "") + f"  → \"answer {p.stem}\""))
         elif meta.get("status") == "approved":
             waiting.append((p.stem, intake_title(text), "Ready to draft", f"type {p.stem}"))
+    for unit in feature.awaiting_look(repo):
+        waiting.append((unit, feature.title(repo, unit), "Built, your look",
+                        f"\"look at {unit}\" for the checklist, then \"{unit} looks good\" or say what's wrong"))
     for b in bps:
         d = describe(repo, b, status_of, run)
         if d["group"] == "needs":
@@ -1167,6 +1230,26 @@ def plain(repo: Repo, text: str, ask, out, command=None) -> str:
     return "\n".join(msgs)       # the shell prints these under the redrawn board, right above the prompt
 
 
+def record_answer(repo: Repo, ident: str, text: str) -> str:
+    """The human answered one of Daedalus's open questions in their own words: record it and close the question."""
+    qs = roles.open_asks(repo, ident)
+    m = re.match(r"\s*(\d+)\s*[:.)]\s*(.*)", text or "", re.S)
+    if m:
+        qs = [q for q in roles.open_asks(repo) if q.number == int(m.group(1))]
+        text = m.group(2)
+    if not qs:
+        return f"✗ answered {ident}: no open question{' about ' + ident if ident else ''}"
+    if len(qs) > 1:
+        return f"✗ answered {ident}: {len(qs)} questions are open about it; say which number"
+    q = qs[0]
+    reply = text.strip()
+    o = next((o for o in q.options if re.match(rf"{o.key}\b", reply)), None)
+    if o and len(reply) <= 2:
+        reply = f"{o.key}: {o.label}"
+    questions.answer(repo.root / roles.ASKS, q, reply)
+    return f"✓ recorded: {q.text} → {reply}"
+
+
 REACT_ROUNDS = 2
 NEEDS_A_LOOK = re.compile(r"✗|NEEDS YOU|STOPPED|nothing can run|^answered", re.I | re.M)
 
@@ -1218,11 +1301,31 @@ def answer_item(repo: Repo, ident: str, ask, out) -> str:
 
 def do_action(repo: Repo, a: dict, ask, out, command=None) -> str:
     do, ident, arg = a["do"], a["id"], a["text"]
-    needs_id = ("open", "show", "approve", "drop", "restore", "check", "merge", "requeue", "change", "finish",
+    needs_id = ("open", "show", "approve", "unapprove", "drop", "restore", "check", "merge", "requeue", "change", "finish", "reopen",
                 "ask_reviewer")
     if do in needs_id and not _known(repo, ident):
         return f"✗ {do} {ident or '(no id)'}: no such item"
     b = state.get(repo, ident) if do in needs_id and ident.startswith(("BP-", "SP-")) else None
+    if ident.startswith("EP-") and do in ("show", "open"):
+        ui.console.print(Panel(Text(feature.summary(repo, ident)), title=Text("The feature", style="bold"),
+                               title_align="left", border_style="cyan", padding=(0, 1)))
+        return ""
+    if ident.startswith("EP-") and do == "approve":
+        msgs = [do_action(repo, {"do": "approve", "id": d.id, "text": ""}, ask, out, command)
+                for d in feature.drafts(repo, ident)]
+        return "\n".join(msgs) or f"{ident} has no drafts to approve"
+    if do == "look":
+        unit = ident or next(iter(feature.awaiting_look(repo)), "")
+        if not unit:
+            return "✗ look: no built feature is waiting for your look"
+        if not arg.strip():
+            ui.console.print(Panel(Markdown(feature.checklist(repo, unit)), title=Text(f"Your look at {unit}",
+                                   style="bold"), title_align="left", border_style="cyan", padding=(0, 1)))
+            return ""
+        # it passes only when it says so; anything else is what's wrong
+        ok = re.match(r"\s*(pass|good|looks good|looks right|ok|okay|fine|yes|lgtm)\b", arg, re.I)
+        note = re.sub(r"^\s*(pass|fail|wrong|bad|no)\b[:,]?\s*", "", arg, flags=re.I)
+        return feature.record_look(repo, unit, "pass" if ok else "fail", "" if ok else note)
     if do == "show":
         if b is None:
             return open_item(repo, ident, ask, out)
@@ -1264,6 +1367,11 @@ def do_action(repo: Repo, a: dict, ask, out, command=None) -> str:
             return f"{b.id} is already {b.status}"
         _drop(repo, b)
         return f"✓ {b.id} dropped (\"restore {b.id}\" brings it back)"
+    if do == "unapprove":
+        if b is None or b.status != "approved":
+            return f"✗ unapprove {ident}: only an approved blueprint that hasn't started goes back to draft"
+        state.transition(repo, b.id, "draft", "you", "approval taken back")
+        return f"✓ {b.id} back to draft"
     if do == "restore":
         if b is None or b.status != "abandoned":
             return f"✗ restore {ident}: it isn't dropped"
@@ -1317,6 +1425,8 @@ def do_action(repo: Repo, a: dict, ask, out, command=None) -> str:
         return execute(repo, ident or None, ask, out)
     if do == "stop":
         return stop_background(repo)
+    if do == "project_check":
+        return project_check(repo, ident or arg, out)
     if do == "create" and arg:
         return create(repo, arg, ask, out)
     if do == "patch" and arg:
@@ -1325,6 +1435,13 @@ def do_action(repo: Repo, a: dict, ask, out, command=None) -> str:
         return plan(repo, arg, ask, out)
     if do == "answer":
         return answer_item(repo, ident, ask, out)
+    if do == "answered":
+        return record_answer(repo, ident, arg)
+    if do == "reopen":
+        if b is None or b.status != "accepted":
+            return f"✗ reopen {ident}: only an accepted blueprint goes back for more work"
+        state.transition(repo, b.id, "in_progress", "you", f"reopened for more work: {arg or 'see the blueprint'}")
+        return f"✓ {b.id} back to the worker ({arg or 'see the blueprint'}); it's reviewed again after"
     if do == "ask_reviewer" and ident:
         return btw(repo, f"{ident} {arg or 'What should I know about this one?'}", ask, out)
     if do == "cleanup":

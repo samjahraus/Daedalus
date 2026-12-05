@@ -85,9 +85,13 @@ session can drive Daedalus too.
 
 ## Design choices
 
-- **Gates stay human.** Approval, model escalation (a struggling worker asks before moving to a stronger
-  model), visual checks, merge and push are yours. Agents never edit a status; every change is checked against
-  its event history.
+- **Speed with checks and balances (the feature flow).** You look a feature's blueprints over once and any yes
+  approves them all. Each is then built, verified and reviewed by a different model, and committed locally when
+  the reviewer accepts it, so the next one starts without waiting on you. You take one look at the built
+  feature, and pushing is yours. It stops for you only on a real problem (a blocked worker, verify still failing
+  after its retries, a model step-up, which always asks). Every blueprint is its own commit, so any one can be
+  undone. `flow: blueprint` in config brings back gates on each blueprint. Agents never edit a status; every
+  change is checked against its event history.
 - **Tokens are budgeted.** Agents run lean (no MCP servers, skills or plugins of your own unless the project
   keeps them), get one context pack with the files they need, resume sessions instead of re-reading, and stop at
   step and context caps. Measured on a small feature: about 284k tokens and $0.36 end to end.

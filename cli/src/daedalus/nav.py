@@ -115,6 +115,74 @@ def _references(text: str) -> list[str]:
     return refs
 
 
+# JavaScript / TypeScript: `import x from "m"`, `import "m"`, `export {x} from "m"`, `import("m")`,
+# `require("m")`. Bare package names are dropped at resolution, so only repo files become edges.
+JS_EXT = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+_JS_IMPORT = re.compile(r'''(?:\bfrom|\bimport|\brequire)\s*\(?\s*["']([^"'\n]+)["']''')
+
+
+def _strip_jsonc(text: str) -> str:
+    """tsconfig is JSON with comments and trailing commas; drop both (strings kept intact)."""
+    text = re.sub(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/', lambda m: m.group(1) or "", text, flags=re.S)
+    return re.sub(r",(\s*[}\]])", r"\1", text)
+
+
+def _js_aliases(top: Path) -> list[tuple[str, list[str]]]:
+    """`compilerOptions.paths` from tsconfig.json or jsconfig.json, as (prefix, [target prefixes]) relative
+    to the repo top. Only `x/*` -> `y/*` and exact entries; longest prefix first, as TypeScript matches."""
+    import json
+    for name in ("tsconfig.json", "jsconfig.json"):
+        p = top / name
+        if not p.is_file():
+            continue
+        try:
+            opts = json.loads(_strip_jsonc(p.read_text(encoding="utf-8"))).get("compilerOptions") or {}
+        except (ValueError, OSError):
+            return []
+        base = (opts.get("baseUrl") or ".").replace("\\", "/")
+        out = []
+        for key, targets in (opts.get("paths") or {}).items():
+            wild = key.endswith("*")
+            tgts = [_norm(f"{base}/{t[:-1] if t.endswith('*') else t}") + ("/" if wild and t.endswith("/*") else "")
+                    for t in targets if isinstance(t, str)]
+            out.append((key[:-1] if wild else key, wild, tgts))
+        return sorted(out, key=lambda a: -len(a[0]))
+    return []
+
+
+def _norm(path: str) -> str:
+    parts: list[str] = []
+    for part in path.replace("\\", "/").split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if parts:
+                parts.pop()
+            continue
+        parts.append(part)
+    return "/".join(parts)
+
+
+def _resolve_js(spec: str, importer: str, aliases, known: set[str]) -> str | None:
+    """The repo file an import specifier names, or None for a package or anything not in the repo."""
+    if spec.startswith("."):
+        bases = [_norm(f"{Path(importer).parent.as_posix()}/{spec}")]
+    else:
+        bases = []
+        for pre, wild, tgts in aliases:
+            if (wild and spec.startswith(pre)) or spec == pre:
+                bases = [_norm(t + spec[len(pre):]) for t in tgts]
+                break
+    for base in bases:
+        # `./x.js` written for a `x.ts` source is TypeScript's ESM convention: try the stem too
+        stem = base[: -len(Path(base).suffix)] if Path(base).suffix in JS_EXT else None
+        for cand in [base, *(base + e for e in JS_EXT), *(f"{base}/index{e}" for e in JS_EXT),
+                     *((stem + e for e in JS_EXT) if stem else ())]:
+            if cand in known:
+                return cand
+    return None
+
+
 def compute_edges(repo: Repo, nodes: list[Node]) -> dict[str, set[str]]:
     files = repo_files(repo)
     owned = {f: o.id for f in files if (o := owner(nodes, f))}
@@ -122,12 +190,22 @@ def compute_edges(repo: Repo, nodes: list[Node]) -> dict[str, set[str]]:
     for f in owned:
         by_tail.setdefault(Path(f).name.lower(), []).append(f)
     deps: dict[str, set[str]] = {n.id: set() for n in nodes}
+    aliases = None
     for f, node_id in owned.items():
-        if Path(f).suffix.lower() not in CODE_EXT:
+        suffix = Path(f).suffix.lower()
+        if suffix not in CODE_EXT and suffix not in JS_EXT:
             continue
         try:
             text = (repo.top / f).read_text(encoding="utf-8", errors="replace")
         except OSError:
+            continue
+        if suffix in JS_EXT:
+            if aliases is None:
+                aliases = _js_aliases(repo.top)
+            for spec in _JS_IMPORT.findall(text):
+                target_file = _resolve_js(spec, f, aliases, owned.keys())
+                if target_file and owned[target_file] != node_id:
+                    deps[node_id].add(owned[target_file])
             continue
         for ref in _references(text):
             ref = ref.replace("\\", "/")

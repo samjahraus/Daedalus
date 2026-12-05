@@ -12,7 +12,7 @@ from pathlib import Path
 
 import yaml
 
-from . import checks, events, harness, live, nav, pack as packs, proxy, scaffold, state, ui, windows
+from . import checks, events, feature, harness, live, nav, pack as packs, proxy, scaffold, state, ui, windows
 from .repo import Refused, Repo, read_doc, section, set_field, strip_comments
 
 EFFORT_STEPS = ["low", "medium", "high", "xhigh", "max"]
@@ -129,10 +129,10 @@ def scope_checker(repo: Repo, bp: state.Blueprint | None):
     listed = set(bp.lst("nav"))
 
     def check(path: str) -> str:
-        if path.startswith(".daedalus/") or path.startswith("/") or ":" in path:
+        if path.startswith(".daedalus/") or path.startswith("/") or ":" in path or checks.is_junk(path):
             return ""
         o = nav.owner(nodes, path)
-        if o and o.id in listed:
+        if (o and o.id in listed) or (not o and checks.named_in(bp.text, path)):
             return ""
         return f"outside scope ({o.id})" if o else "outside scope (no node)"
     return check
@@ -254,6 +254,9 @@ def _call(repo: Repo, role: str, cfg: dict, prompt: str, pack_path: Path, intera
     hint = rtk_hint(h.name)
     if hint:
         prompt += " " + hint
+    if role == "architect" and deferred_note(repo):
+        prompt += deferred_note(repo) + " When drafting, don't write acceptance criteria, tasks or `verify:` " \
+                                        "entries that need it."
     stdin = cfg.get("_resume_prompt") or (pack_text + "\n\n---\n\n# Task\n\n" + prompt)
     if dry_run:
         cmd = (h.interactive_cmd(cfg, prompt, repo.top) if interactive
@@ -342,10 +345,36 @@ def _call(repo: Repo, role: str, cfg: dict, prompt: str, pack_path: Path, intera
             ev["last_said"] = (res.last_message or "")[-600:]
     res.metrics = ev.get("metrics")
     if bp:
+        fix_encoding(bp.dir)
         bp.log(ev)
     else:
         log_repo_call(repo, ev)
     return res
+
+
+def fix_encoding(folder: Path) -> list[str]:
+    """Agents on Windows sometimes write a line in the ANSI codepage (PowerShell's Add-Content, Set-Content), and
+    every later read of that file as UTF-8 crashes. Re-save such lines as UTF-8 (read as cp1252) so the
+    blueprint's records stay readable. Returns the files it fixed."""
+    fixed = []
+    for p in folder.glob("*"):
+        if p.suffix not in (".md", ".yaml", ".yml", ".txt") or not p.is_file():
+            continue
+        raw = p.read_bytes()
+        try:
+            raw.decode("utf-8")
+            continue
+        except UnicodeDecodeError:
+            pass
+        lines = []
+        for line in raw.split(b"\n"):
+            try:
+                lines.append(line.decode("utf-8"))
+            except UnicodeDecodeError:
+                lines.append(line.decode("cp1252", errors="replace"))
+        p.write_bytes("\n".join(lines).encode("utf-8"))
+        fixed.append(p.name)
+    return fixed
 
 
 def changed_rows(repo: Repo, run, before: set[str], scope) -> list[tuple]:
@@ -355,6 +384,11 @@ def changed_rows(repo: Repo, run, before: set[str], scope) -> list[tuple]:
     after = dirty_now(repo)
     for f in sorted(after - before):
         files.setdefault(f, "edit")
+    prints = getattr(before, "prints", None)
+    if prints:
+        for f in sorted(after & before):
+            if f in prints and prints[f] != after.prints.get(f):
+                files.setdefault(f, "edit")      # already dirty, and this run changed it again
     files = {f: v for f, v in files.items() if not f.startswith(".daedalus/")}
     stats: dict[str, tuple[int, int]] = {}
     if files and repo.is_git():
@@ -377,8 +411,33 @@ def changed_rows(repo: Repo, run, before: set[str], scope) -> list[tuple]:
     return rows
 
 
-def dirty_now(repo: Repo) -> set[str]:
-    return set(repo.changed_files(None)) if repo.is_git() else set()
+class Dirty(set):
+    """The dirty files, plus a fingerprint of each one's content, so a run's edit to a file that was already
+    dirty still shows (a worker editing through shell commands reports no file edits of its own)."""
+    def __init__(self, files=(), prints: dict | None = None):
+        super().__init__(files)
+        self.prints = prints or {}
+
+
+HASH_MAX = 8 * 1024 * 1024   # bigger dirty files (art, captures) are compared by size and time only
+
+
+def _fingerprint(p: Path):
+    try:
+        st = p.stat()
+        if st.st_size > HASH_MAX:
+            return (st.st_size, st.st_mtime_ns)
+        import hashlib
+        return hashlib.blake2b(p.read_bytes(), digest_size=16).hexdigest()
+    except OSError:
+        return None
+
+
+def dirty_now(repo: Repo) -> Dirty:
+    if not repo.is_git():
+        return Dirty()
+    files = repo.changed_files(None)
+    return Dirty(files, {f: _fingerprint(repo.top / f) for f in files})
 
 
 def card(repo: Repo, bp: state.Blueprint | None, role: str, res, outcome: str, ok, before: set[str],
@@ -434,8 +493,20 @@ def setup_check(repo: Repo) -> None:
                       + "\n`daedalus doctor` shows the fix for each")
 
 
+def deferred_note(repo: Repo) -> str:
+    """Tiers that run on the whole project when the human asks (before a release), never per blueprint. A
+    blueprint drafted earlier may still name them; nobody should run them or hold work for them."""
+    tiers = list(repo.config.get("on_demand_tiers") or [])
+    if not tiers:
+        return ""
+    t = " and ".join(f"`{x}`" for x in tiers)
+    return (f" The {t} check runs on the whole project only when the human asks, before a release, not per "
+            f"blueprint. Don't run it, and treat an acceptance criterion or task that asks for it as deferred to "
+            f"that release check (say so in the worklog or review), never as a reason to hold or send back the work.")
+
+
 def work(repo: Repo, bp_id: str, interactive: bool = False, dry_run: bool = False, over_budget: bool = False,
-         out=print, proxy_override: str | None = None) -> str:
+         out=print, proxy_override: str | None = None, harness: str | None = None, model: str | None = None) -> str:
     bp = state.get(repo, bp_id)
     if not dry_run and bp.status in ("approved", "changes_requested", "escalated", "in_progress"):
         # a proxy that's down refuses the call; check before the status moves, not after
@@ -448,6 +519,11 @@ def work(repo: Repo, bp_id: str, interactive: bool = False, dry_run: bool = Fals
     elif bp.status != "in_progress":
         raise Refused(f"{bp.id} is '{bp.status}'; /work needs approved, changes_requested or in_progress")
     cfg = role_cfg(repo, "worker", bp)
+    if harness:   # the steerer picks the harness per work item (--cli codex), over config
+        cfg["cli"] = harness
+        cfg.pop("model", None)
+    if model:
+        cfg["model"] = model
     if proxy_override:
         cfg["_proxy_override"] = proxy_override
     session, why = resume_plan(repo, bp, cfg)
@@ -458,11 +534,11 @@ def work(repo: Repo, bp_id: str, interactive: bool = False, dry_run: bool = Fals
         across = related_session(repo, bp, cfg)
     if session and not interactive:
         cfg["_resume"] = session
-        cfg["_resume_prompt"] = resume_prompt(repo, bp)
+        cfg["_resume_prompt"] = resume_prompt(repo, bp) + deferred_note(repo)
         out(f"  resuming the worker's last session ({why}): it keeps its context, so it doesn't re-read the repo")
     elif across:
         cfg["_resume"], cfg["_resume_from"] = across["session"], across["bp"]
-        cfg["_resume_prompt"] = across_prompt(repo, bp, across["bp"], p)
+        cfg["_resume_prompt"] = across_prompt(repo, bp, across["bp"], p) + deferred_note(repo)
         out(f"  continuing the worker's session from {across['bp']} ({across['why']}): the shared context is "
             f"already there, so only {bp.id}'s part of the pack is sent")
     folder = rel(repo, bp.dir)
@@ -479,7 +555,7 @@ def work(repo: Repo, bp_id: str, interactive: bool = False, dry_run: bool = Fals
               f"failures. When done, append an entry to "
               f"{folder}/worklog.md and write {folder}/nav-delta.yaml (templates in .daedalus/templates/). Never "
               f"edit any status field. Block (a '## Blocked' section with a question, format in DAEDALUS.md) only "
-              f"for a decision about the work itself, not for your sandbox or tooling.")
+              f"for a decision about the work itself, not for your sandbox or tooling." + deferred_note(repo))
     if bp.is_patch:
         cap = patch_max_files(repo)
         prompt += (f" This is a PATCH: a tiny change with no architect spec, so the request in the blueprint's Goal "
@@ -519,6 +595,14 @@ def work(repo: Repo, bp_id: str, interactive: bool = False, dry_run: bool = Fals
                    f"`daedalus replay {bp.id}` before running it again"), False
     elif res.interrupted:
         msg, ok = f"{bp.id}: run stopped; still in_progress. /work {bp.id} picks it up again", None
+    elif res.exit_code not in (0, None) and res.run and res.run.errors and not dirty_now(repo) - before:
+        # the agent itself failed (a usage limit, a login, a network error) before doing anything: say that,
+        # not a missing worklog
+        err = res.run.errors[-1].strip()
+        limit = re.search(r"usage limit|rate limit|quota|credits", err, re.I)
+        msg, ok = (f"{bp.id}: the worker couldn't run: {err[:300]}"
+                   + (" Nothing was spent on the work; /execute carries on once the limit resets." if limit
+                      else f" Nothing was changed; /work {bp.id} tries again.")), False
     elif _is_blocked(bp) and not blocked_before:
         state.transition(repo, bp.id, "escalated", "cli", "worker reported blocked")
         msg, ok = f"{bp.id}: worker is blocked; escalated to you (see worklog.md)", False
@@ -662,12 +746,15 @@ def resume_prompt(repo: Repo, bp: state.Blueprint) -> str:
 # ---------- reviewer ----------
 
 def review(repo: Repo, bp_id: str, dry_run: bool = False, over_budget: bool = False, out=print,
-           proxy_override: str | None = None) -> str:
+           proxy_override: str | None = None, anyway: bool = False) -> str:
     bp = state.get(repo, bp_id)
     if bp.status == "implemented":
         results = checks.precheck(repo, bp.id)
         out(checks.render(results))
-        if not checks.passed(results):
+        if not checks.passed(results) and anyway:
+            # the steerer judged these paperwork: the reviewer sees them as facts in its pack and weighs them
+            out(f"  note: pre-review failures sent to the reviewer as facts (--anyway)")
+        elif not checks.passed(results):
             return (f"{bp.id}: pre-review failed, no reviewer call made. Fix the failures, or send it back with "
                     f"/mark {bp.id} in_progress --by cli")
         if not dry_run:
@@ -694,7 +781,13 @@ def review(repo: Repo, bp_id: str, dry_run: bool = False, over_budget: bool = Fa
                     extra=[("pre-review results (facts; don't redo these)", checks.render(results))]
                     + review_groups(repo, bp, base, changed, len(diff))
                     + ([("captures from the capture tier", "\n".join(f"- `{c}`" for c in captures))] if captures else []))
-    path = packs.write(repo, p, f"{bp.id}-reviewer", over_budget)
+    # the diff is most of a review pack and the reviewer has to read it: a big change (a removal) goes over the
+    # budget by its nature, so send it with a note instead of stopping the queue (the worker's pack stays strict)
+    over = packs.check_budgets(repo, p)
+    if over and not over_budget:
+        out("  note: the reviewer's pack is over budget (" + "; ".join(over) + ") because the change is large; "
+            "sending it anyway.")
+    path = packs.write(repo, p, f"{bp.id}-reviewer", True)
     folder = rel(repo, bp.dir)
     prompt = (f"You are the Daedalus reviewer for {bp.id}. Read the context pack at {rel(repo, path)} in full. "
               f"Write {folder}/review-{n}.md from .daedalus/templates/review.md with blueprint: {bp.id}, cycle: {n}, "
@@ -704,7 +797,10 @@ def review(repo: Repo, bp_id: str, dry_run: bool = False, over_budget: bool = Fa
               f"pass, then judge every acceptance criterion; open other files only when something isn't shown."
               + (" Look at each capture listed in the pack once (open the image file); together with "
                  ".daedalus/visual.md they're how this change is checked by eye. Judge only what they show; the "
-                 "human does the final look." if captures else ""))
+                 "human does the final look." if captures else "")
+              + deferred_note(repo)
+              + (" The human looks at the built feature once at the end, not per blueprint: an acceptance criterion "
+                 "only they can judge by eye isn't a reason to hold this one." if feature.on(repo) else ""))
     before = dirty_now(repo)
     res = _call(repo, "reviewer", cfg, prompt, path, False, bp, dry_run, out)
     if res is None:
@@ -791,17 +887,31 @@ def _review_outcome(repo: Repo, bp: state.Blueprint, n: int, res) -> tuple[str, 
 
 # ---------- architect ----------
 
+def message_text(message: str) -> str:
+    """A request is its text, or a path to a file holding it: the intake keeps the words, not the path."""
+    p = Path(message.strip().strip('"'))
+    try:
+        if len(message) < 260 and p.is_file():
+            return p.read_text(encoding="utf-8")
+    except OSError:
+        pass
+    return message
+
+
+INTAKE_STEPS = 50   # reading the request across the repo, the breakdown, and sometimes the one blueprint too
+
+
 def create(repo: Repo, message: str, interactive: bool = True, dry_run: bool = False, out=print) -> str:
     if not message.strip():
         raise Refused("nothing to take in: give a message, or a path to a file holding it")
-    p = Path(message.strip().strip('"'))
-    if len(message) < 260 and p.is_file():
-        message = p.read_text(encoding="utf-8")
+    message = message_text(message)
     first = re.sub(r"\s+", " ", message.strip())[:60]
     path = scaffold.create(repo, "intake", first, message=message)
     cfg = role_cfg(repo, "architect")
-    pack_path = architect_pack(repo, None, f"{path.stem}-architect", lambda c: [("open blueprints", _open_list(repo, c))],
-                               out)
+    # The intake rides in the pack, so an architect without a file tool still sees the request.
+    pack_path = architect_pack(repo, None, f"{path.stem}-architect",
+                               lambda c: [(f"the intake ({rel(repo, path)})", path.read_text(encoding="utf-8")),
+                                          ("open blueprints", _open_list(repo, c))], out)
     prompt = (f"You are the Daedalus architect. Read the context pack at {rel(repo, pack_path)} in full. Then process "
               f"{rel(repo, path)}: number every discrete request in the Items table in the requester's words; map "
               f"each to nav nodes, open blueprints and locked ADRs; propose the breakdown (epics, blueprints, patches, "
@@ -892,6 +1002,10 @@ def architect_cfg(repo: Repo, bp: state.Blueprint | None, kind: str | None = Non
     return cfg
 
 
+def _arch_cap(repo: Repo) -> int:
+    return int(((repo.config.get("limits") or {}).get("max_steps") or {}).get("architect") or 0)
+
+
 def _architect(repo: Repo, prompt: str, tag: str, bp: state.Blueprint | None = None, out=print,
                extra: list | None = None, kind: str | None = None, steps: int | None = None):
     """One headless architect call that edits files, then hands control back to the dashboard. `steps` raises
@@ -904,11 +1018,15 @@ def _architect(repo: Repo, prompt: str, tag: str, bp: state.Blueprint | None = N
     pack_path = architect_pack(repo, bp, f"{tag}-architect", lambda c: [("open blueprints", _open_list(repo, c, bp)),
                                                                      ("plans", plans_list(repo, c))] + list(extra or []),
                                out)
+    # Codex reads files through its shell (it has no separate read tool), so it may run read-only commands.
+    tools = ("Read and search with read-only shell commands (rg, Get-Content, git log/show); change files only "
+             "with your edit tool, and run nothing that builds, tests or changes state."
+             if cfg.get("cli") == "codex" else
+             "You have file tools only (read, search, edit, write): don't try to run commands.")
     full = (f"You are the Daedalus architect, run from the dashboard; the human is waiting and will answer your "
             f"questions in Daedalus, not in this session. Read the context pack at {rel(repo, pack_path)} in full "
             f"first. {prompt}\n\nQuestion format, wherever you ask the human something:\n{FORMAT_HELP}\n\n"
-            f"Never edit a `status:` field or events.jsonl. Do not change source code. You have file tools only "
-            f"(read, search, edit, write): don't try to run commands."
+            f"Never edit a `status:` field or events.jsonl. Do not change source code. {tools}"
             + (f"\n\nBudget: about {budget} tool steps, then the run is stopped and unwritten work is lost. Read "
                f"only what you will cite (search first, then read the part you need), write each file as soon as "
                f"you can, and refine it after; leave the last few steps for writing." if budget else ""))
@@ -954,12 +1072,14 @@ def intake_headless(repo: Repo, message: str, out=print) -> tuple[Path, state.Bl
     from . import questions
     if not message.strip():
         raise Refused("say what you want built")
+    message = message_text(message)
     first = re.sub(r"\s+", " ", message.strip())[:60]
     path = scaffold.create(repo, "intake", first, message=message)
     prov_path = scaffold.create(repo, "blueprint", "Untitled draft")
     prov = state.get(repo, "-".join(prov_path.parent.name.split("-")[:2]))
     blank = prov_path.read_text(encoding="utf-8")
-    _architect(repo, f"Process {rel(repo, path)}: number every discrete request in the Items table in the "
+    scaffolded = path.read_text(encoding="utf-8")
+    res = _architect(repo, f"Process {rel(repo, path)}: number every discrete request in the Items table in the "
                      f"requester's words; map each to nav nodes, open blueprints, plans and locked ADRs; propose the "
                      f"breakdown (blueprints, and an epic only when several belong together) under Proposed "
                      f"breakdown. Put every ambiguity you can't settle from the repo under Open questions in the "
@@ -970,12 +1090,28 @@ def intake_headless(repo: Repo, message: str, out=print) -> tuple[Path, state.Bl
                      f"{path.stem}#N) and use {prov.id} as the ID in the breakdown and the Items Outcome column: that "
                      f"saves a second call. Otherwise leave {prov.id} exactly as it is; Daedalus removes it, and the "
                      f"human never sees it: don't mention it in what you say. In the breakdown's ID column, label "
-                     f"blueprints still to draft A, B, C (just the letter), and refer to them by that letter.",
-               path.stem, out=out)
+                     f"blueprints still to draft A, B, C (just the letter), and refer to them by that letter.\n\n"
+                     f"The request, as the human wrote it (also in {rel(repo, path)}):\n\n{message.strip()}",
+               path.stem, out=out, steps=max(INTAKE_STEPS, _arch_cap(repo)))
     text = path.read_text(encoding="utf-8")
     prov = state.reload(prov)
     rows = [l for l in section(text, "Proposed breakdown").splitlines()
             if l.strip().startswith("|") and re.search(r"\|\s*`?(blueprint|spike|epic)`?\s*\|", l, re.I)]
+    if not rows and prov_path.read_text(encoding="utf-8") == blank and text != scaffolded:
+        # it wrote something, but no breakdown row Daedalus can read: keep it for the human, never delete work
+        _sh.rmtree(prov_path.parent, ignore_errors=True)
+        raise Refused(f"{path.stem}: the architect wrote the intake, but its Proposed breakdown has no row with a "
+                      f"blueprint/spike/epic type that Daedalus can read. Open {rel(repo, path)}, fix the table, "
+                      f"then /approve {path.stem}")
+    if not rows and prov_path.read_text(encoding="utf-8") == blank:
+        # nothing written: never show the empty template as "the architect proposes"
+        _sh.rmtree(prov_path.parent, ignore_errors=True)
+        path.unlink(missing_ok=True)
+        why = ("stopped at its step cap" if res and getattr(res, "capped_by", "") == "steps"
+               else "stopped at its context cap" if res and getattr(res, "capped_by", "") == "context"
+               else f"ended (exit {res.exit_code})" if res and res.exit_code else "finished")
+        raise Refused(f"the architect {why} without writing a breakdown, so nothing was kept. Split the request "
+                      f"into smaller /create calls, or raise limits.max_steps.architect in config.yaml.")
     used = (prov_path.read_text(encoding="utf-8") != blank and not questions.parse(text) and len(rows) == 1
             and prov.id in rows[0] and not state.validate(prov))
     if used:
@@ -1290,11 +1426,20 @@ def apply_nav_delta(repo: Repo, bp: state.Blueprint) -> str:
 
 # ---------- plain words: the architect reads what the human asks and says what Daedalus should do ----------
 
-DISPATCH_STEPS = 8
+DISPATCH_STEPS = 16     # room to read a few blueprints, worklogs and reviews when the human asks about them
 DISPATCH_ACTIONS = """Done straight away (only when the human's words ask for it on those items; otherwise suggest it):
 - show <id>: print a blueprint's summary and status, no questions asked. For "show me", "what's in", "look at".
-- approve <id>: approve a draft. Its open questions, if any, are asked first; an incomplete one is refused.
-  Asking to start, run or build drafts ("start the rest", "go ahead with 003") is asking to approve them.
+  An epic id (show EP-01) shows the whole feature on one screen: the quick look before they say go.
+- approve <id>: approve a draft, or every draft of a feature with its epic id (approve EP-01). Its open
+  questions, if any, are asked first; an incomplete one is refused. The flow (see the board's "Flow:"):
+  in the feature flow the human looks the drafts over once and ANY yes approves them ("yes", "go", "looks
+  good", "move on to them"), then you execute. The only rule: they must have seen the drafts first. If they
+  haven't (no show of them in this conversation), show the feature (show EP-01) and ask "go?" in "ask"; their
+  next yes approves and executes.
+- unapprove <id>: take an approval back (an approved blueprint that hasn't started goes back to draft).
+- look <EP or id> [pass|fail <note>]: the human's one look at a built feature (feature flow, "Built, your look"
+  on the board). Empty text shows them the checklist; "EP-01 looks good" is pass; what's wrong is fail with
+  that note, then create or patch a fix (it's already committed locally).
 - drop <id>: drop a blueprint or close an intake ("delete", "remove", "clean up the copies"). Undoable.
 - restore <id>: bring a dropped blueprint back as a draft.
 - finish <id>: close out a blueprint. On an accepted one it passes the check waiting on the human and merges
@@ -1305,10 +1450,17 @@ DISPATCH_ACTIONS = """Done straight away (only when the human's words ask for it
   "the leaves are too red on BP-001" is a fail with that note).
 - merge <id> [push]: commit only that blueprint's files; put "push" in text when they say to push too.
 - requeue <id>: a stopped blueprint back in line, unchanged.
+- reopen <id> <why>: send an accepted blueprint back to the worker for more work (after a `change` added to it,
+  or "get to work on it" when it's already accepted). Never record a failed check to do this.
+- answered <id> <reply>: record the human's answer to one of your open questions when they answer it in their
+  own words ("A, add it to the guide"); start text with the question's number ("2: A") when several are open
+  about that id.
 - execute <id or empty>: run one blueprint, or everything planned, in the background (the human keeps talking to
   you meanwhile). Put it after the approves and merges it depends on (a blueprint waiting on another's merge
   runs only once that one is merged). Only one background run at a time.
 - stop: stop the background run.
+- project_check <tier>: run a verify tier on the whole project, only when the human asks ("run the package
+  check before the release"); text is the tier name (default package).
 - cleanup: delete merged branches, stale worktree records and old run caches.
 - push: push the current branch.
 Walk-throughs and new work:
@@ -1363,7 +1515,7 @@ def add_asks(repo: Repo, asks: list[str]) -> list[str]:
     if not new:
         return []
     n = max([q.number for q in questions.parse(text)] or [0])
-    lines = "".join(f"{n + i}. {a}\n" for i, a in enumerate(new, 1))
+    lines = "".join(_ask_lines(n + i, a) for i, a in enumerate(new, 1))
     text = re.sub(r"(?m)^## Open questions[ \t]*\r?\n(?:\s*None\.\s*\n)?", lambda m: "## Open questions\n\n", text, 1)
     span = re.search(r"(?m)^## Open questions[ \t]*\r?\n", text)
     nxt = re.search(r"(?m)^##\s+", text[span.end():])
@@ -1372,6 +1524,21 @@ def add_asks(repo: Repo, asks: list[str]) -> list[str]:
     text = text[:span.end()] + (body + "\n" if body.strip() else "\n") + lines + "\n" + text[at:]
     path.write_text(re.sub(r"\n{3,}", "\n\n", text), encoding="utf-8")
     return new
+
+
+def _ask_lines(n: int, ask: str) -> str:
+    """One ask as a numbered question; options written inline ("... A: yes ... B: no") become lettered choices,
+    so the wizard offers them as letters."""
+    parts = re.split(r"(?:^|\s)([A-D])[:)]\s+", ask)
+    if len(parts) < 5 or [p for p in parts[1::2]] != [chr(65 + i) for i in range(len(parts[1::2]))]:
+        return f"{n}. {ask}\n"
+    out = f"{n}. {parts[0].strip()}\n"
+    for key, label in zip(parts[1::2], parts[2::2]):
+        label = label.strip().rstrip(".")
+        rec = bool(re.search(r"\(recommended\b[^)]*\)", label, re.I))
+        label = re.sub(r"\s*\(recommended\b[^)]*\)", "", label, flags=re.I).strip()
+        out += f"   - {key}: {label}{' (recommended)' if rec else ''}\n"
+    return out
 
 
 def open_asks(repo: Repo, ident: str = "") -> list:
@@ -1398,7 +1565,8 @@ def dispatch(repo: Repo, message: str, board: str, session: str | None = None, o
              f"already open. Actions, "
              f"in the order the human wants them:\n{DISPATCH_ACTIONS}\n\nThe human's own words are the go-ahead: "
              f"do what they ask without asking back, and when they ask for an outcome (\"finish 001 and start the "
-             f"rest\"), send every step it takes, in order (finish BP-001, approve the drafts, then execute), "
+             f"rest\"), send every step it takes, in order (finish BP-001, approve the drafts they've seen, then "
+             f"execute), "
              f"never just the first step with a note telling them to say the next. But approve, drop, check, merge "
              f"and push only what their words ask for; never on your own initiative. Use ids exactly as the board shows them; a bare number after "
              f"an id means the same prefix (\"BP-003 & 004\" is BP-003 and BP-004); \"it\", \"them\", \"the "
@@ -1423,6 +1591,19 @@ def dispatch(repo: Repo, message: str, board: str, session: str | None = None, o
               f"{rel(repo, pack_path)} in full. The human says: \"{message.strip()}\"\n\n{rules}")
     res = _call(repo, "daedalus", cfg, prompt, pack_path, False, None, False, out)
     text = (res.last_message if res else "") or ""
+    if res and res.run and res.run.session and (res.capped or "```" not in text):
+        # it ran out of steps reading, or stopped before its answer: one short turn to answer with what it has,
+        # never a silent nothing
+        cfg2 = steer_cfg(repo)
+        cfg2["max_steps"] = 1
+        cfg2["_resume"] = res.run.session
+        cfg2["_resume_prompt"] = ("Stop reading now. Answer the human with what you've found so far: your reply "
+                                  "(plain text, say what you couldn't check), then the ```json block.")
+        res2 = _call(repo, "daedalus", cfg2, prompt, pack_path, False, None, False, out)
+        text = (res2.last_message if res2 else "") or text
+        res = res2 or res
+    if not text.strip():
+        text = "I couldn't finish reading that in time, so I did nothing. Ask again, or more narrowly."
     reply, actions = parse_dispatch(text)
     reply = re.sub(r"\*\*(.+?)\*\*", r"\1", reply)       # a terminal shows markdown bold as raw asterisks
     return {"reply": reply, "actions": actions, "asks": parse_asks(text),

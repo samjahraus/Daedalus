@@ -62,6 +62,13 @@ limits:
     reviewer: 25
     architect: 30
 
+# How work moves.
+# feature: you look a feature's blueprints over once and any yes approves them all; each one is then built,
+#   verified, reviewed and committed locally in order, without waiting on you; you look at the built feature
+#   once at the end (visual work) and push. Every blueprint is its own local commit, so any one can be undone.
+# blueprint: the older gates on each blueprint: your approval, your visual check and your merge.
+flow: feature
+
 # Who approves what. Merge always stays with you.
 # auto_if_from_intake: skip blueprint approval when the intake breakdown that produced it was approved.
 gates:
@@ -75,6 +82,9 @@ gates:
 #   verify retry or a review round never pays for them again. Both must pass before merge.
 human_tiers: [visual]
 final_tiers: [package]
+# - on_demand_tiers never run per blueprint, even one that lists them: you run them on the whole project when you
+#   say ("run the package check before the release", or `daedalus verify package`).
+on_demand_tiers: []
 verify_gates:
   low:  [fast, full]
   med:  [fast, full]

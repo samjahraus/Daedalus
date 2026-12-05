@@ -1,0 +1,7 @@
+{
+  "name": "daedalus",
+  "version": "0.1.0",
+  "description": "Daedalus as a steerer: one Opus session plans and diagnoses, sends workers (Claude or Codex) one blueprint each, and has a separate model review every change before it commits locally.",
+  "author": { "name": "Kalopsia" },
+  "keywords": ["daedalus", "blueprints", "review", "workflow"]
+}

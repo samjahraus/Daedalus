@@ -1,0 +1,14 @@
+{
+  "name": "kalopsia",
+  "owner": {
+    "name": "Kalopsia"
+  },
+  "description": "Kalopsia's internal Claude Code plugins.",
+  "plugins": [
+    {
+      "name": "daedalus",
+      "source": "./plugin",
+      "description": "Daedalus steerer: plans, dispatches workers, independent review, local commits."
+    }
+  ]
+}

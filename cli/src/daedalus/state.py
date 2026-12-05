@@ -24,9 +24,9 @@ TRANSITIONS: dict[str, tuple[set[str], set[str]]] = {
     "in_review":         ({"implemented"}, {"cli", "you"}),
     "accepted":          ({"in_review"}, {"reviewer", "cli"}),
     "changes_requested": ({"in_review"}, {"reviewer", "cli"}),
-    "merged":            ({"accepted"}, {"you"}),
+    "merged":            ({"accepted"}, {"you", "cli"}),    # cli: the feature flow commits accepted work locally
     "escalated":         (OPEN | {"draft"}, set(ACTORS)),
-    "draft":             ({"escalated", "abandoned"}, {"you"}),     # abandoned -> draft: restore
+    "draft":             ({"escalated", "abandoned", "approved"}, {"you"}),   # restore; take back an approval
     "abandoned":         ({"draft", "escalated"}, {"you"}),
 }
 
@@ -180,6 +180,11 @@ def validate(bp: Blueprint) -> list[str]:
         for heading in ("Goal", "Approach", "Acceptance criteria"):
             if not section(bp.text, heading):
                 errs.append(f"section '{heading}' is empty")
+        # pre-review and the reviewer find criteria by their AC-N label: catch a missing one at draft time
+        acs = section(bp.text, "Acceptance criteria")
+        if (re.search(r"(?m)^\s*-\s*\[[ x]\]\s*\S", acs)
+                and not re.search(r"(?m)^\s*-\s*\[[ x]\]\s*AC-\d+:?\s*\S", acs)):
+            errs.append("acceptance criteria need labels: start each one '- [ ] AC-1: ...'")
     return errs
 
 
@@ -196,6 +201,7 @@ def required_tiers(repo: Repo, bp: Blueprint, stage: str | None = None) -> list[
         except Refused:
             pass
     tiers -= {"fast"}
+    tiers -= set(repo.config.get("on_demand_tiers") or [])   # only when you ask (a release check), never per blueprint
     human = set(repo.config["human_tiers"])
     final = set(repo.config.get("final_tiers") or []) - human
     if stage == "review":
@@ -203,7 +209,8 @@ def required_tiers(repo: Repo, bp: Blueprint, stage: str | None = None) -> list[
     elif stage == "final":
         tiers &= final          # slow machine tiers (a strict package build): once, after the reviewer accepts
     elif stage == "merge":
-        tiers &= human
+        # feature flow: your look is once, at the end of the feature, not on every blueprint before it commits
+        tiers &= human if str(repo.config.get("flow") or "feature") != "feature" else set()
     return sorted(tiers)
 
 
@@ -245,10 +252,19 @@ def check_preconditions(repo: Repo, bp: Blueprint, target: str) -> None:
         for name in ("worklog.md", "nav-delta.yaml"):
             if not (bp.dir / name).is_file():
                 raise Refused(f"{name} is missing from {bp.dir.name}/")
-        if not bp.is_spike:
+        # a blueprint that changed no file (a carry-over that only records a human check) has no nav change to
+        # describe: asking for an entry per listed node only sends the worker round in circles
+        changed = [f for e in bp.events() if e.get("type") == "files" for f in e.get("files") or []]
+        if not bp.is_spike and changed:
+            from . import nav
+            # only the listed nodes whose files the change touched owe an entry: a node the plan named but the
+            # work never reached has nothing to describe (unknown owners keep every listed node required)
+            nodes = nav.load_nodes(repo)
+            owners = {getattr(nav.owner(nodes, str(f).replace("\\", "/")), "id", None) for f in changed}
+            touched = set(bp.lst("nav")) if None in owners and not nodes else owners
             delta = (bp.dir / "nav-delta.yaml").read_text(encoding="utf-8")
-            missing = [n for n in bp.lst("nav")
-                       if not re.search(rf"(?m)^\s*-?\s*id:\s*{re.escape(n)}\s*$", delta)]
+            missing = [n for n in bp.lst("nav") if n in touched
+                       and not re.search(rf"(?m)^\s*-?\s*id:\s*{re.escape(n)}\s*$", delta)]
             if missing:
                 raise Refused(f"nav-delta.yaml has no entry for: {', '.join(missing)}")
     elif target == "in_review":
@@ -324,6 +340,12 @@ def transition(repo: Repo, bp_id: str, target: str, by: str, note: str | None = 
         head = repo.git("rev-parse", "HEAD", check=False)
         if head and " " not in head:
             ev["base"] = head
+        if previous == "approved":
+            # a fresh attempt: files already changed or untracked now (your work in progress, art made by other
+            # tools) aren't this blueprint's unless its run changes them, so remember what they hold
+            already = repo.changed_files(None)
+            if len(already) <= 5000:
+                ev["already_changed"] = repo.file_stamps(already)
     if note:
         ev["note"] = note
     bp.log(ev)

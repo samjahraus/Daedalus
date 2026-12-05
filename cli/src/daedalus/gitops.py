@@ -38,11 +38,13 @@ def blueprint_files(repo: Repo, bp: state.Blueprint) -> tuple[list[str], list[st
     touched, mixed = set(), set()
     for e in bp.events():
         if e.get("type") == "files":
+            # changed before this blueprint first touched it: yours. A later run (a resume, a retry) finds the
+            # blueprint's own earlier edits already there; those aren't yours.
+            mixed |= set(e.get("already_dirty") or []) - touched
             touched |= set(e.get("files") or [])
-            mixed |= set(e.get("already_dirty") or [])
     folder = bp.dir.relative_to(repo.top).as_posix() + "/"
     own = {f for f in dirty if f.startswith(folder)}
-    code = sorted(f for f in touched if f in dirty)
+    code = sorted(f for f in touched if f in dirty and "__pycache__/" not in f and not f.endswith((".pyc", ".pyo")))
     return code + sorted(own), sorted(f for f in mixed if f in dirty)
 
 

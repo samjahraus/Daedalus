@@ -40,12 +40,43 @@ def diff_base(repo: Repo, bp: state.Blueprint) -> str | None:
     return repo.git("merge-base", "HEAD", base_branch, check=False) or None
 
 
+def is_junk(path: str) -> bool:
+    """Generated litter that's never part of a change: Python bytecode caches."""
+    return "__pycache__/" in path or path.endswith((".pyc", ".pyo"))
+
+
+def _by_folder(files: list[str], show: int = 5) -> str:
+    """"SourceArt/IvyLeaves_v3/shapes/ (24), Source/X.h": many files read as the folders they're in."""
+    from collections import Counter
+    folders = Counter(f.rsplit("/", 1)[0] + "/" if "/" in f else f for f in files)
+    parts = [f"{d} ({n})" if n > 1 else next(f for f in files if f.startswith(d) or f == d)
+             for d, n in folders.most_common(show)]
+    return ", ".join(parts) + (f", and {len(folders) - show} more places" if len(folders) > show else "")
+
+
+def named_in(bp_text: str, path: str) -> bool:
+    """The blueprint asks for this file by name, so it's in scope even when no nav node covers it yet (a new
+    header, a source image). `T_BostonIvy_Roll` also matches a list written as "`T_BostonIvy_BC`, ..., `_Roll`"."""
+    stem = path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+    if len(stem) < 4:
+        return False
+    if stem in bp_text:
+        return True
+    head, _, tail = stem.rpartition("_")
+    return bool(head) and len(head) >= 4 and head in bp_text and f"_{tail}" in bp_text
+
+
 def own_files(repo: Repo, bp: state.Blueprint, base: str | None) -> tuple[list[str], list[str]]:
     """(files this blueprint changed, files it shares with another open blueprint). Blueprints work in place in
     one checkout, so a later one's uncommitted edits sit beside an earlier one's until it merges: files only another
     open blueprint's worker recorded editing belong to that one. Files nobody recorded (written by a tool or a
     script) still count, so nothing slips through unchecked."""
-    changed = repo.changed_files(base)
+    changed = [f for f in repo.changed_files(base) if not is_junk(f)]
+    # files that were already changed when this attempt started and still hold the same content aren't its work
+    stamps = next((e["already_changed"] for e in reversed(bp.events()) if e.get("already_changed") is not None), {})
+    if stamps:
+        now = repo.file_stamps([f for f in changed if f in stamps])
+        changed = [f for f in changed if f not in stamps or now[f] != stamps[f]]
 
     def recorded(b: state.Blueprint) -> set[str]:
         return {f for e in b.events() if e.get("type") == "files" for f in e.get("files") or []}
@@ -94,7 +125,7 @@ def precheck(repo: Repo, bp_id: str) -> list[Check]:
         o = nav.owner(nodes, f)
         if o:
             touched_nodes.add(o.id)
-        if o and o.id in listed:
+        if (o and o.id in listed) or (not o and named_in(bp.text, f)):
             continue
         where = f"node {o.id}" if o else "no node"
         out_of_scope.append(f"{f} ({where})")
@@ -111,7 +142,10 @@ def precheck(repo: Repo, bp_id: str) -> list[Check]:
         ok = len(code_files) <= cap
         out.append(Check("patch size", ok, f"{len(code_files)} files changed (patch cap {cap})" if ok else
                          f"{len(code_files)} files changed, over the patch cap of {cap}: too big for a patch. Drop it "
-                         f"and ask for it with /create, so the architect specs it"))
+                         f"and ask for it with /create, so the architect specs it. Files: "
+                         + _by_folder(code_files)
+                         + ". Files that changed while it ran but aren't the worker's (yours, another tool's) count "
+                           "too: move them aside and run it again"))
     else:
         out.append(Check("scope (INV-01)", not unexplained, detail))
 

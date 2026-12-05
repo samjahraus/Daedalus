@@ -222,6 +222,7 @@ def _agent_daedalus_problems(path: str) -> list[str]:
 
 SETUP_FAIL_RE = events.SETUP_FAIL_RE
 SETUP_FAIL_LIMIT = 3
+SEARCH_CMD_RE = re.compile(r"(?:^|[\s'\"(|;&])(?:rg|grep|findstr|select-string|git\s+(?:log|grep|show))(?:\.exe)?\s", re.I)
 
 
 def setup_failure(row, own: str) -> str:
@@ -230,7 +231,9 @@ def setup_failure(row, own: str) -> str:
     if row.verb != "run" or row.status != "fail":
         return ""
     text = f"{row.target} {row.extra}"
-    if own and own in text.lower().replace("/", "\\"):
+    # a search over Daedalus's run logs prints the install path harmlessly: only the command counts there
+    where = row.target if SEARCH_CMD_RE.search(row.target) else text
+    if own and own in where.lower().replace("/", "\\"):
         return "own"
     return "setup" if SETUP_FAIL_RE.search(text) else ""
 

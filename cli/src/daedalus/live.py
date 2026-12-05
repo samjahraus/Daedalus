@@ -14,9 +14,18 @@ from .repo import Repo
 
 
 def _write(path: Path, data: dict) -> None:
+    """Best effort: on Windows the swap fails while anyone has the file open (a dashboard, a `cat`). A status
+    file must never take down the run it describes (IvyFlow BP-011 died silently that way), so retry, then skip."""
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data), encoding="utf-8")
-    os.replace(tmp, path)
+    for wait in (0.05, 0.2, 0.5, None):
+        try:
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            os.replace(tmp, path)
+            return
+        except OSError:
+            if wait is None:
+                return
+            time.sleep(wait)
 
 
 def _read(path: Path) -> dict:

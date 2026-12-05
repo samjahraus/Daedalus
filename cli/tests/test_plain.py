@@ -1,6 +1,7 @@
 """Offline checks for plain words in the shell: the architect's answer is parsed into actions and Daedalus does
 them (gates still come up as their usual choice), and drafting never copies a blueprint that already exists.
 Run: uv run python tests/test_plain.py"""
+import re
 import sys
 from pathlib import Path
 
@@ -277,6 +278,41 @@ def test_answer_walks_every_question_as_a_wizard():
     assert [q.text for q in roles.open_asks(r)] == ["BP-999: unrelated"]     # only the ones about it
 
 
+def test_inline_options_become_choices():
+    r = make_repo()
+    roles.add_asks(r, ["BP-002: Should the guide list Blade Start? A: yes, add a row (recommended, artists see "
+                       "it). B: no, leave it out."])
+    q, = roles.open_asks(r)
+    assert q.text == "BP-002: Should the guide list Blade Start?"
+    assert [(o.key, o.recommended) for o in q.options] == [("A", True), ("B", False)]
+    assert q.options[0].label == "yes, add a row" and q.options[1].label == "no, leave it out"
+
+
+def test_answers_in_your_own_words_and_reopening_accepted_work():
+    r = make_repo()
+    a, b = three(r)[:2]
+    roles.add_asks(r, [f"{a}: Should the guide list it? A: yes (recommended). B: no.", f"{b}: one?", f"{b}: two?"])
+    real = dash.wizard
+    dash.wizard = no_wizard
+    try:
+        _, msg = fake(r, acts(("answered", a, "A"), ("answered", b, "yes"), ("answered", b, "3: no"),
+                              ("reopen", a, "add the guide row")))
+    finally:
+        dash.wizard = real
+    assert f"✓ recorded: {a}: Should the guide list it? → A: yes" in msg
+    assert "2 questions are open" in msg and f"→ no" in msg                  # ambiguous asks for the number
+    assert [q.text for q in roles.open_asks(r)] == [f"{b}: one?"]
+    assert "only an accepted blueprint" in msg                                 # a draft can't be reopened
+    bp, prev = state.get(r, a), "approved"
+    for to in ("in_progress", "implemented", "in_review", "accepted"):
+        bp.log({"type": "transition", "by": "cli", "from": prev, "to": to})
+        prev = to
+    bp.path.write_text(bp.path.read_text(encoding="utf-8").replace("status: approved", "status: accepted"),
+                       encoding="utf-8")
+    _, msg = fake(r, acts(("reopen", a, "add the guide row")))
+    assert state.reload(bp).status == "in_progress" and "back to the worker" in msg
+
+
 def test_answering_later_stops_the_walk():
     r = make_repo()
     roles.add_asks(r, ["BP-001: one?", "BP-001: two?"])
@@ -348,3 +384,15 @@ if __name__ == "__main__":
         if name.startswith("test_") and callable(fn):
             fn()
             print(f"ok {name}")
+
+
+def test_siblings_with_one_title_but_different_goals_are_not_copies():
+    r = make_repo()
+    a, b, c = drafts(r, "Tighten the guide", "Tighten the guide", "Tighten the guide")
+    for x, goal in ((a, "Appearance and Custom leaves read shorter."), (b, "Climbing and Tagging read shorter."),
+                    (c, "Appearance and Custom leaves read shorter.")):
+        x.path.write_text(re.sub(r"(?ms)^## Goal\s*\n.*?(?=^## )", f"## Goal\n\n{goal}\n\n", x.path.read_text(encoding="utf-8"), count=1),
+                          encoding="utf-8")
+    a, b, c = (state.reload(x) for x in (a, b, c))
+    assert dash.duplicate_of(r, b) is None
+    assert dash.duplicate_of(r, c).id == a.id

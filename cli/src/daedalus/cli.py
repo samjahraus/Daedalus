@@ -553,8 +553,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("text")
     s.add_argument("--by", default="you", choices=state.ACTORS)
 
-    s = sub.add_parser("verify", help="run verify tiers for a blueprint (default: the pending gates)")
-    s.add_argument("id")
+    s = sub.add_parser("verify", help="run verify tiers for a blueprint (default: the pending gates), or a tier on "
+                                      "the whole project (`daedalus verify package` before a release)")
+    s.add_argument("id", help="a blueprint id, or a tier name to run on the whole project")
     s.add_argument("tiers", nargs="*")
     s.add_argument("--record", "--result", dest="record", choices=["pass", "fail"],
                    help="record a result without running (for runs done by hand)")
@@ -584,6 +585,11 @@ def build_parser() -> argparse.ArgumentParser:
                        help="override this role's proxy setting for this call")
         if name == "work":
             s.add_argument("--interactive", action="store_true", help="open the worker's own session instead")
+            s.add_argument("--cli", choices=["claude", "codex"], help="this run's harness, over config")
+            s.add_argument("--model", help="this run's model, over config")
+        else:
+            s.add_argument("--anyway", action="store_true",
+                           help="call the reviewer even when pre-review fails; the failures go to it as facts")
 
     s = sub.add_parser("create", help="take raw requests into a new intake and have the architect break them down")
     s.add_argument("message", nargs="+", help="the text, or a path to a file holding it")
@@ -734,10 +740,23 @@ def run(ctx: Ctx, argv: list[str], ask=input, out=print) -> None:
     elif cmd == "note":
         state.get(repo, a.id).log({"type": "note", "by": a.by, "note": a.text})
         out("note logged")
+    elif cmd == "verify" and not a.id.upper().startswith(("BP-", "SP-")):
+        # a tier on the whole project, not tied to a blueprint: the release checks you run when you say so
+        for tier in [a.id] + a.tiers + a.tier_opts:
+            res = verify.run_tier(repo, tier)
+            out(f"project {tier}: {'PASS' if res.passed else 'FAIL'}  (summary: {res.summary or res.log})")
     elif cmd == "verify":
         bp = state.get(repo, a.id)
         stage = "final" if bp.status == "accepted" else "review"    # the slow tiers wait until the review accepts
         tiers = (a.tiers + a.tier_opts) or ["fast"] + state.pending_tiers(repo, bp, repo.code_id(), stage)
+        deferred = [t for t in tiers if t in (repo.config.get("on_demand_tiers") or [])]
+        if deferred and not a.record:
+            # a release check: the whole project, when the human asks; never one blueprint's run
+            out(f"  {', '.join(deferred)}: runs on the whole project when the human asks, before a release, not per "
+                f"blueprint; skipped (treat it as deferred)")
+            tiers = [t for t in tiers if t not in deferred]
+            if not tiers:
+                return
         if a.record:
             code = a.commit or repo.code_id()
             for t in tiers:
@@ -759,9 +778,9 @@ def run(ctx: Ctx, argv: list[str], ask=input, out=print) -> None:
         state.get(repo, a.id).log(ev)
         out("call logged")
     elif cmd == "work":
-        out(roles.work(repo, a.id, a.interactive, a.dry_run, a.over_budget, out, a.proxy))
+        out(roles.work(repo, a.id, a.interactive, a.dry_run, a.over_budget, out, a.proxy, a.cli, a.model))
     elif cmd == "review":
-        out(roles.review(repo, a.id, a.dry_run, a.over_budget, out, a.proxy))
+        out(roles.review(repo, a.id, a.dry_run, a.over_budget, out, a.proxy, a.anyway))
     elif cmd == "create":
         if a.dry_run:
             out(roles.create(repo, " ".join(a.message), not a.headless, a.dry_run, out))
@@ -792,7 +811,19 @@ def run(ctx: Ctx, argv: list[str], ask=input, out=print) -> None:
         from . import dash
         out(dash.open_item(repo, a.id, ask, out) or "")
     elif cmd == "draft":
-        out(roles.draft(repo, a.id, a.interactive, a.dry_run, out))
+        if a.interactive or a.dry_run:
+            out(roles.draft(repo, a.id, a.interactive, a.dry_run, out))
+        else:
+            # the dashboard's path: Daedalus creates the blueprints first and the architect's step budget grows
+            # with their number (the old path ran every draft under the plain architect cap and got cut off)
+            if read_doc(state.get_intake(repo, a.id))[0].get("status") != "approved":
+                raise Refused(f"{a.id} isn't approved; approve the breakdown first (/approve {a.id})")
+            new = roles.draft_headless(repo, a.id, out)
+            out(f"{len(new)} drafts:")
+            for b in new:
+                errs = state.validate(b)
+                out(f"  {b.id} {b.meta.get('title')}: " + ("ready for approval" if not errs and not b.has_open_questions()
+                                                          else "; ".join(errs) or "has open questions"))
     elif cmd == "setup":
         raise Refused(f"{repo.top.name} is already set up (it has .daedalus/). `daedalus init` profiles it again")
     elif cmd == "init":
@@ -1001,7 +1032,7 @@ def setup_command(a) -> int:
               f"Next is `daedalus init`: the architect reads the code and drafts .daedalus/project.md (stack, build "
               f"and verify commands) and the nav map, and asks about anything it can't tell.")
         go = a.init
-        if go is None and sys.stdin.isatty():
+        if go is None and ui.stdin_is_terminal():
             go = (input("  Run init now? It opens a Claude session (architect, Opus) [Y/n] ").strip().lower()
                   in ("", "y", "yes"))
         if go:
@@ -1043,18 +1074,18 @@ def main(argv: list[str] | None = None) -> int:
         try:
             safe = answer_or_refuse(input)
             msg = dash.plain(repo, " ".join(argv), safe, print,
-                             lambda av: run(Ctx(repo, sys.stdin.isatty()), av, ask=safe))
+                             lambda av: run(Ctx(repo, ui.stdin_is_terminal()), av, ask=safe))
         except Refused as e:
             print(f"refused: {e}", file=sys.stderr)
             msg = ""
-        if sys.stdin.isatty() and sys.stdout.isatty():
+        if ui.stdin_is_terminal() and sys.stdout.isatty():
             return shell(repo, msg or "")    # its first draw ends with the For you block
         box = dash.for_you(repo, msg or "")
         if box:
             ui.console.print(box)
         return 0
     try:
-        run(Ctx(repo, sys.stdin.isatty()), argv, ask=answer_or_refuse(input))
+        run(Ctx(repo, ui.stdin_is_terminal()), argv, ask=answer_or_refuse(input))
     except Refused as e:
         print(f"refused: {e}", file=sys.stderr)
         return 2

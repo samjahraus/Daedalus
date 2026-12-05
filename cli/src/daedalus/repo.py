@@ -25,8 +25,10 @@ DEFAULT_CONFIG = {
     "limits": {"max_review_cycles": 3, "max_verify_retries": 5, "parallel_workers": 1, "max_resumes": 2,
                "max_steps": {"worker": 60, "reviewer": 25, "architect": 30}},
     "verify_gates": {"low": ["fast", "full"], "med": ["fast", "full"], "high": ["fast", "full", "visual"]},
+    "flow": "feature",              # feature: one look before and after a feature; blueprint: gates on each one
     "human_tiers": ["visual"],
     "final_tiers": ["package"],     # slow machine tiers: run once after the reviewer accepts, not every round
+    "on_demand_tiers": [],          # never per blueprint: run on the whole project when you ask (before a release)
     "warnings_fail": [],
     "pack_budgets": {"core": 6000, "project": 4000, "blueprint": 20000, "call": 40000, "files": 8000},
     "base_branch": "main",
@@ -206,8 +208,10 @@ class Repo:
         if not self.is_git():
             return "nogit"
         head = self.git("rev-parse", "--short=7", "HEAD", check=False) or "nohead"
-        diff = self.git("diff", "HEAD", "--binary", "--", ".", ":(exclude).daedalus", check=False)
-        untracked = self.git("ls-files", "--others", "--exclude-standard", "--", ".", ":(exclude).daedalus",
+        # bytecode caches come and go as scripts run; they're never the code under test
+        junk = (":(exclude,glob)**/__pycache__/**", ":(exclude,glob)**/*.pyc")
+        diff = self.git("diff", "HEAD", "--binary", "--", ".", ":(exclude).daedalus", *junk, check=False)
+        untracked = self.git("ls-files", "--others", "--exclude-standard", "--", ".", ":(exclude).daedalus", *junk,
                              check=False)
         if not diff and not untracked:
             return head
@@ -233,6 +237,15 @@ class Repo:
         out |= set(self.git("ls-files", "--others", "--exclude-standard", "--", ".", ":(exclude).daedalus",
                             check=False).splitlines())
         return sorted(x for x in out if x)
+
+    def file_stamps(self, files: list[str]) -> dict[str, str]:
+        """A short content fingerprint per file ("-" when it's gone), to tell later whether it changed."""
+        import hashlib
+        out = {}
+        for f in files:
+            p = self.top / f
+            out[f] = hashlib.sha1(p.read_bytes()).hexdigest()[:16] if p.is_file() else "-"
+        return out
 
     def diff_text(self, base: str | None, limit_chars: int) -> str:
         if not self.is_git():

@@ -653,3 +653,24 @@ def ab_view(data: dict, proxy_status: str) -> Group:
                       "proxy, so it is the same on both arms by design. proxy saved is Headroom's own count and "
                       "includes any other traffic through the same proxy during the call.", style="dim"))
     return Group(*parts)
+
+
+def stdin_is_terminal() -> bool:
+    """A person can answer at stdin. On Windows a redirected-empty stdin (NUL) still reports isatty(), so a
+    background or piped run would otherwise think it can ask and spin on prompts nobody answers."""
+    import os
+    import sys
+    try:
+        if not sys.stdin or not sys.stdin.isatty():
+            return False
+    except (ValueError, OSError):
+        return False
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        import msvcrt
+        mode = ctypes.c_uint()
+        return bool(ctypes.windll.kernel32.GetConsoleMode(msvcrt.get_osfhandle(sys.stdin.fileno()), ctypes.byref(mode)))
+    except Exception:
+        return False
