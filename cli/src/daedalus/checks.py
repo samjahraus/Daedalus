@@ -151,12 +151,13 @@ def precheck(repo: Repo, bp_id: str) -> list[Check]:
 
     # nav delta covers every node the diff touched
     delta = (bp.dir / "nav-delta.yaml").read_text(encoding="utf-8") if (bp.dir / "nav-delta.yaml").is_file() else ""
-    missing = sorted(n for n in touched_nodes | listed
+    # the nodes the diff touched owe an entry; a listed node the work never reached has nothing to describe
+    missing = sorted(n for n in touched_nodes
                      if not re.search(rf"(?m)^\s*-?\s*id:\s*{re.escape(n)}\s*$", delta))
     if bp.is_spike:
         missing = []
     out.append(Check("nav-delta covers touched nodes", not missing,
-                     f"missing: {', '.join(missing)}" if missing else "every touched or listed node has an entry"))
+                     f"missing: {', '.join(missing)}" if missing else "every touched node has an entry"))
 
     # verify gates on this exact code
     pend = state.pending_tiers(repo, bp, None, "review")

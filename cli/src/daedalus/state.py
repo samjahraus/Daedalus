@@ -22,7 +22,7 @@ TRANSITIONS: dict[str, tuple[set[str], set[str]]] = {
                           {"worker", "cli", "you"}),
     "implemented":       ({"in_progress"}, {"worker", "cli"}),
     "in_review":         ({"implemented"}, {"cli", "you"}),
-    "accepted":          ({"in_review"}, {"reviewer", "cli"}),
+    "accepted":          ({"in_review", "changes_requested"}, {"reviewer", "cli", "you"}),   # you: overrule a review, with a note
     "changes_requested": ({"in_review"}, {"reviewer", "cli"}),
     "merged":            ({"accepted"}, {"you", "cli"}),    # cli: the feature flow commits accepted work locally
     "escalated":         (OPEN | {"draft"}, set(ACTORS)),
@@ -229,7 +229,8 @@ def pending_tiers(repo: Repo, bp: Blueprint, code: str | None = None, stage: str
     return pend
 
 
-def check_preconditions(repo: Repo, bp: Blueprint, target: str) -> None:
+def check_preconditions(repo: Repo, bp: Blueprint, target: str, by: str | None = None,
+                        note: str | None = None) -> None:
     if target == "approved":
         errs = validate(bp)
         if errs:
@@ -289,6 +290,12 @@ def check_preconditions(repo: Repo, bp: Blueprint, target: str) -> None:
         pend = pending_tiers(repo, bp, None, "merge")
         if pend:
             raise Refused(f"your {' and '.join(pend)} check hasn't passed yet; do it before merging")
+    elif target == "accepted" and bp.status == "changes_requested":
+        # only the human overrules a review, and says why
+        if by != "you":
+            raise Refused("only you can accept over a changes_requested review")
+        if not (note or "").strip():
+            raise Refused("overruling a review needs a note saying why (--note)")
     elif target in ("accepted", "changes_requested"):
         rev = bp.latest_review()
         if not rev:
@@ -314,7 +321,7 @@ def transition(repo: Repo, bp_id: str, target: str, by: str, note: str | None = 
         raise Refused(f"{bp.id} is '{bp.status}'; '{target}' needs one of: {', '.join(sorted(allowed_from))}")
     if by not in allowed_by:
         raise Refused(f"'{by}' can't move a blueprint to '{target}' (allowed: {', '.join(sorted(allowed_by))})")
-    check_preconditions(repo, bp, target)
+    check_preconditions(repo, bp, target, by, note)
 
     if target == "changes_requested":
         cycles = 1

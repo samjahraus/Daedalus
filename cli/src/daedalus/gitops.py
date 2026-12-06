@@ -42,6 +42,12 @@ def blueprint_files(repo: Repo, bp: state.Blueprint) -> tuple[list[str], list[st
             # blueprint's own earlier edits already there; those aren't yours.
             mixed |= set(e.get("already_dirty") or []) - touched
             touched |= set(e.get("files") or [])
+    if not any(e.get("type") == "files" for e in bp.events()):
+        # a steerer's subagent worker records no files event: take what the scope check measured, the diff since
+        # this attempt started minus files that were already changed then and still hold the same content
+        from . import checks
+        touched = {f for f in checks.own_files(repo, bp, checks.diff_base(repo, bp))[0]
+                   if not f.startswith(".daedalus/")}
     folder = bp.dir.relative_to(repo.top).as_posix() + "/"
     own = {f for f in dirty if f.startswith(folder)}
     code = sorted(f for f in touched if f in dirty and "__pycache__/" not in f and not f.endswith((".pyc", ".pyo")))
@@ -63,7 +69,12 @@ def commit_message(repo: Repo, bp: state.Blueprint) -> str:
         except Refused:
             meta = {}
         who = f" by {meta['reviewer_model']}" if meta.get("reviewer_model") else ""
-        lines.append(f"Reviewed{who}: accepted ({rev[2].name}).")
+        verdict = "accepted" if meta.get("verdict") == "accept" else str(meta.get("verdict") or "no verdict")
+        lines.append(f"Reviewed{who}: {verdict} ({rev[2].name}).")
+    over = next((e for e in reversed(bp.events()) if e.get("type") == "transition" and e.get("to") == "accepted"
+                 and e.get("from") == "changes_requested"), None)
+    if over:
+        lines.append(f"Review overruled: {over.get('note') or 'no note'}")
     lines.append(f"Daedalus-Blueprint: {bp.id}")
     return "\n".join(lines) + "\n"
 
