@@ -73,6 +73,27 @@ def test_architect_pack_shrinks_lists_over_budget():
     assert notes and "over budget" in notes[-1]
 
 
+def test_notes_reach_the_worker_and_reviewer():
+    r = make_repo()
+    b = roles.patch_blueprint(r, "Add a flag")
+    assert packs.notes_block(b) is None
+    b.log({"type": "note", "by": "architect", "note": "Do not patch the vendored parser"})
+    b.log({"type": "note", "by": "cli", "note": "the worker hit the step cap"})
+    b.log({"type": "note", "by": "you", "note": "Use the stock release instead"})
+    for role in ("worker", "reviewer"):
+        text = packs.build(r, role, state.reload(b)).render()
+        assert "Do not patch the vendored parser" in text and "Use the stock release instead" in text, role
+        assert "step cap" not in text, role
+        assert text.index("Do not patch") < text.index("Use the stock release"), role
+    assert "Do not patch" not in packs.build(r, "architect", state.reload(b)).render()
+    # a resumed session gets layers 4 and up, so a note logged mid-run still reaches it
+    assert "Use the stock release" in packs.build(r, "worker", state.reload(b)).render(min_layer=4)
+    for i in range(packs.NOTES_MAX + 2):
+        b.log({"type": "note", "by": "you", "note": f"note {i}"})
+    block = packs.notes_block(state.reload(b))
+    assert "older notes left out" in block and f"note {packs.NOTES_MAX + 1}" in block and "Do not patch" not in block
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

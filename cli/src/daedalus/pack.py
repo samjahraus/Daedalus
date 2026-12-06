@@ -161,6 +161,9 @@ def build(repo: Repo, role: str, bp: Blueprint | None = None, extra: list[tuple[
             pack.add(4, f"route {name}", text)
 
         pack.add(5, f"{bp.id} blueprint", bp.text)
+        if role in ("worker", "reviewer"):
+            pack.add(5, f"{bp.id} notes (newest last; a later note overrides an earlier one and the blueprint "
+                        "where they conflict)", notes_block(bp))
         if role == "worker":
             for title, body in file_blocks(repo, named_files(repo, bp), "as it is now; named by the blueprint"):
                 pack.add(5, title, body)
@@ -182,6 +185,24 @@ def build(repo: Repo, role: str, bp: Blueprint | None = None, extra: list[tuple[
     for title, body in extra or []:
         pack.add(5, title, body)
     return pack
+
+
+NOTES_MAX = 8               # the most recent notes a pack carries; older ones are summarised by count
+
+
+def notes_block(bp: Blueprint) -> str | None:
+    """Notes logged with `daedalus note` by people, the architect or the reviewer. They are direction given after
+    the blueprint was written (Sam's answers, a redirect after a stopped run), so the worker and reviewer must see
+    them. Notes the CLI logs about its own runs are left out: they describe runs, not what to do."""
+    notes = [e for e in bp.events() if e.get("type") == "note" and e.get("by") != "cli" and e.get("note")]
+    if not notes:
+        return None
+    lines = []
+    if len(notes) > NOTES_MAX:
+        lines.append(f"({len(notes) - NOTES_MAX} older notes left out)")
+    for e in notes[-NOTES_MAX:]:
+        lines.append(f"- {e.get('ts', '')} by {e.get('by', 'you')}: {e['note']}")
+    return "\n".join(lines)
 
 
 TERSE = ("This is low-risk work, so keep your words short: worklog entries and review notes in a few bullets, "

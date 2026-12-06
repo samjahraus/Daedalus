@@ -24,7 +24,7 @@ Run each as `PYTHONIOENCODING=utf-8 uv run --project C:/Kalopsia/Daedalus/cli da
 | `new epic --title "..."` / `new spike --title "..."` | An epic folder, or a spike (deliverable: a measurement or an answer, no product code) |
 | `approve BP-NNN --yes` | Approve a draft (validates it first: labelled ACs, nav, sections) |
 | `mark BP-NNN <status> --by cli\|worker\|you [--note "..."]` | Move status: `in_progress` before a worker starts, `implemented` when it's done, `escalated` then `abandoned` to drop one |
-| `note BP-NNN "..."` | Add a note to its events (decisions, Sam's answers) |
+| `note BP-NNN "..." [--by you\|architect\|reviewer]` | Add a note to its events (decisions, Sam's answers, a redirect). The worker and reviewer get every note in their next pack, newest last, and a later note overrides the blueprint where they conflict. Notes `--by cli` are run records and stay out of packs |
 | `requeue BP-NNN` | Put a stopped blueprint back to approved if its spec is unchanged |
 
 ## Work and checks
