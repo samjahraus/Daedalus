@@ -105,6 +105,20 @@ def test_spikes_skip_the_project_tiers():
     assert state.required_tiers(r, plain) == sorted(set(r.config["verify_gates"].get("med", [])) - {"fast"})
 
 
+def test_resume_prompt_carries_the_open_handoff():
+    r = make_repo()
+    b = roles.patch_blueprint(r, "Add a flag")
+    (b.dir / "worklog.md").write_text("# Worklog\n\n<!-- ## Handoff\ntemplate text -->\n\n## Entry 1\n\n"
+                                      "**Done:** parser\n\n## Handoff\n\n- Wire the flag into main, then test it\n",
+                                      encoding="utf-8")
+    b.log({"type": "call", "by": "worker", "cli": "codex", "model": "m", "exit": 0, "session": "s"})
+    b.log({"type": "note", "by": "you", "note": "resuming"})
+    p = roles.resume_prompt(r, state.reload(b))
+    assert "Wire the flag into main" in p and "template text" not in p and "until the blueprint itself is done" in p
+    (b.dir / "worklog.md").write_text("# Worklog\n\n## Entry 1\n\n**Done:** all\n", encoding="utf-8")
+    assert roles.open_handoff(state.reload(b)) is None
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

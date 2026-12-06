@@ -732,15 +732,32 @@ def resume_prompt(repo: Repo, bp: state.Blueprint) -> str:
     notes = [e.get("note") for e in after if e.get("type") in ("note", "route") and e.get("note")]
     if notes:
         parts.append("The human added: " + "; ".join(notes))
+    handoff = open_handoff(bp)
+    if handoff:
+        parts.append("Your worklog's latest Handoff lists work still open:\n\n" + handoff)
     if not parts:
         parts.append("Your last run ended before the blueprint was finished (the worklog entry or nav-delta.yaml "
                      "is missing or incomplete). Finish it.")
     folder = rel(repo, bp.dir)
-    return (f"Daedalus again, for {bp.id}. You built it earlier in this session; since then:\n\n"
+    return (f"Daedalus again, for {bp.id}. You worked on it earlier in this session; since then:\n\n"
             + "\n\n".join(parts)
-            + f"\n\nFix that and keep everything else as it is. Run `daedalus verify {bp.id} fast`, then add a "
-              f"worklog entry in {folder}/worklog.md for this cycle and update {folder}/nav-delta.yaml if your "
-              f"changes touch other nodes. Same rules as before: no branches or commits, no status edits.")
+            + f"\n\nAct on that, then carry on until the blueprint itself is done (its acceptance criteria, or a "
+              f"spike's Done when), not only this change: a note that just says to resume means pick up the open "
+              f"work. Run `daedalus verify {bp.id} fast`, then add a worklog entry in {folder}/worklog.md for this "
+              f"cycle (with a Handoff section if work is still open when you stop) and update "
+              f"{folder}/nav-delta.yaml if your changes touch other nodes. Same rules as before: no branches or "
+              f"commits, no status edits.")
+
+
+def open_handoff(bp: state.Blueprint) -> str | None:
+    """The worklog's latest `## Handoff` section, or None. A run that stops at a cap or mid-task leaves one;
+    without it in the resume prompt, a resumed worker treats the new cycle as a small fix and stops."""
+    p = bp.dir / "worklog.md"
+    if not p.is_file():
+        return None
+    text = re.sub(r"(?s)<!--.*?-->", "", p.read_text(encoding="utf-8"))
+    found = re.findall(r"(?ms)^## Handoff[ \t]*\n(.*?)(?=^## |\Z)", text)
+    return (found[-1].strip() or None) if found else None
 
 
 # ---------- reviewer ----------
