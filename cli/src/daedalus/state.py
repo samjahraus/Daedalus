@@ -389,7 +389,13 @@ def record_verify(repo: Repo, bp_id: str, tier: str, result: str, commit: str, b
     bp.log(ev)
     msgs = []
     if result == "fail":
-        fails = sum(1 for e in reload(bp).attempt() if e.get("type") == "verify" and e.get("result") == "fail")
+        fails = 0                         # failures of this tier since its last pass: a pass resets the count
+        for e in reversed(reload(bp).attempt()):
+            if e.get("type") != "verify" or e.get("tier") != tier:
+                continue
+            if e.get("result") == "pass":
+                break
+            fails += e.get("result") == "fail"
         cap = repo.limit("max_verify_retries")
         msgs.append(f"failures this attempt: {fails}/{cap}")
         if fails >= cap:

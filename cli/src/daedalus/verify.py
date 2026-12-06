@@ -17,7 +17,9 @@ from .repo import Refused, Repo, section
 PARSERS: dict[str, list[re.Pattern]] = {
     "msvc": [re.compile(r"^\s*(?P<file>(?:[A-Za-z]:)?[^:()\r\n]+?)\((?P<line>\d+)(?:,\d+)?\)\s*:\s*"
                         r"(?P<sev>fatal error|error|warning)\s+(?P<code>[A-Z]+\d+)\s*:\s*(?P<msg>.+)$"),
-             re.compile(r"(?P<sev>fatal error|error|warning)\s+(?P<code>LNK\d+)\s*:\s*(?P<msg>.+)$")],
+             re.compile(r"(?P<sev>fatal error|error|warning)\s+(?P<code>LNK\d+)\s*:\s*(?P<msg>.+)$"),
+             # the compiler's own lines, no file: "c1xx: fatal error C1076: compiler limit: internal heap limit reached"
+             re.compile(r"^\s*(?:c1xx|c1|c2|cl)\s*:\s*(?P<sev>fatal error|error|warning)\s+(?P<code>C\d{4})\s*:\s*(?P<msg>.+)$")],
     "ubt": [re.compile(r"^(?:\[[^\]]*\]\s*)?(?P<sev>ERROR|Error):\s*(?P<msg>.+)$")],
     "shader": [re.compile(r"(?P<file>[^\s\"']+\.(?:usf|ush))\((?P<line>\d+)(?:,\d+)?\)\s*:?\s*"
                           r"(?P<sev>error|warning)[^:]*:\s*(?P<msg>.+)$"),

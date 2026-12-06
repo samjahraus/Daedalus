@@ -34,6 +34,7 @@ def test_msvc_and_shader_and_dedupe():
         "/Plugin/SSDM/Private/SSDM.usf(171,5): error X3004: undeclared identifier 'Prev'",
         "UnrealEditor-SSDM.dll : error LNK2019: unresolved external symbol",
         "LogInit: Display: nothing to see here",
+        "c1xx: fatal error C1076: compiler limit: internal heap limit reached",
     ])
     found = parse(log, ["msvc", "ubt", "shader"])
     errors = [f for f in found if f.severity == "error"]
@@ -43,7 +44,8 @@ def test_msvc_and_shader_and_dedupe():
     assert msgs.count("C2065") == 1, msgs                    # deduplicated
     assert "could not be bound" in msgs and "Failed to compile global shader" in msgs
     assert "SSDM.usf:171" in msgs and "LNK2019" in msgs
-    assert len(errors) == 5, msgs
+    assert "C1076" in msgs, msgs                             # the compiler's own fatal line, with no file
+    assert len(errors) == 6, msgs
 
 
 if __name__ == "__main__":
