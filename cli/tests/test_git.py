@@ -75,6 +75,16 @@ def test_merge_commits_only_the_blueprints_files():
     assert state.reload(b).status == "merged"
 
 
+def test_merge_commits_a_new_route():
+    r = repo_with_wip()
+    b = accepted_blueprint(r)
+    delta = f"blueprint: {b.id}\nnodes: []\nnew_nodes: []\nroute:\n  task_type: add-app\n  steps: [app.py]\n"
+    (b.dir / "nav-delta.yaml").write_text(delta, encoding="utf-8")
+    msg = roles.merge(r, b.id, push=False)
+    assert "Committed" in msg, msg
+    assert ".daedalus/nav/routes/add-app.md" in git(r, "show", "--name-only", "--format=", "HEAD").splitlines()
+
+
 def test_merge_can_leave_mixed_files_out():
     r = repo_with_wip()
     b = accepted_blueprint(r)

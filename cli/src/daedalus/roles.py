@@ -1394,7 +1394,9 @@ def merge(repo: Repo, bp_id: str, out=print, push: bool | None = None, leave_out
     applied = apply_nav_delta(repo, bp)
     state.transition(repo, bp.id, "merged", by)
     msg = f"{bp.id}: merged. Nav delta applied: {applied or 'nothing to apply'}."
-    nav_files = [rel(repo, repo.root / "nav" / "nodes" / f"{n.strip()}.md") for n in applied.split(",") if n.strip()]
+    # `applied` lists node ids and "route <task_type>" entries; routes are picked up below by last_used
+    nav_files = [rel(repo, repo.root / "nav" / "nodes" / f"{n.strip()}.md") for n in applied.split(",")
+                 if n.strip() and not n.strip().startswith("route ")]
     nav_files += [rel(repo, p) for p in (repo.root / "nav" / "routes").glob("*.md")
                   if f"last_used: {bp.id}" in p.read_text(encoding="utf-8")] if (repo.root / "nav" / "routes").is_dir() else []
     try:
@@ -1442,6 +1444,7 @@ def apply_nav_delta(repo: Repo, bp: state.Blueprint) -> str:
     route = data.get("route") or {}
     if route.get("task_type") and route.get("steps"):
         rpath = repo.root / "nav" / "routes" / f"{route['task_type']}.md"
+        rpath.parent.mkdir(parents=True, exist_ok=True)
         if rpath.is_file():
             t = rpath.read_text(encoding="utf-8")
             m = re.search(r"(?m)^uses:\s*(\d+)", t)
