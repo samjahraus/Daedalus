@@ -119,6 +119,15 @@ def test_resume_prompt_carries_the_open_handoff():
     assert roles.open_handoff(state.reload(b)) is None
 
 
+def test_a_usage_limit_stop_is_not_implemented():
+    assert roles.stopped_by_limit("Your usage limit was reached, so I stopped before doing any work.")
+    assert roles.stopped_by_limit("Claude AI usage limit reached|1765000000")
+    assert roles.stopped_by_limit("You've hit your limit. Resets 5pm.")
+    assert not roles.stopped_by_limit("Built the flag parser and its tests; all pass.")
+    assert not roles.stopped_by_limit("Done. " + "x" * 400 + " added a rate limit reached guard")
+    assert not roles.stopped_by_limit(None)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

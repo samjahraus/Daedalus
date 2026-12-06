@@ -603,6 +603,11 @@ def work(repo: Repo, bp_id: str, interactive: bool = False, dry_run: bool = Fals
         msg, ok = (f"{bp.id}: the worker couldn't run: {err[:300]}"
                    + (" Nothing was spent on the work; /execute carries on once the limit resets." if limit
                       else f" Nothing was changed; /work {bp.id} tries again.")), False
+    elif stopped_by_limit(res.last_message):
+        # the agent exited cleanly but said it stopped at its usage limit: the work is not done, whatever the
+        # worklog holds
+        msg, ok = (f"{bp.id}: the worker stopped at its usage limit; still in_progress. /work {bp.id} carries on "
+                   f"once the limit resets (its worklog handoff says where)"), False
     elif _is_blocked(bp) and not blocked_before:
         state.transition(repo, bp.id, "escalated", "cli", "worker reported blocked")
         msg, ok = f"{bp.id}: worker is blocked; escalated to you (see worklog.md)", False
@@ -614,6 +619,16 @@ def work(repo: Repo, bp_id: str, interactive: bool = False, dry_run: bool = Fals
             msg, ok = f"{bp.id}: still in_progress ({e})", False
     card(repo, bp, "worker", res, msg, ok, before)
     return msg
+
+
+LIMIT_RE = re.compile(r"\b(usage|rate) limit (was |has been |is )?(reached|hit)|\bhit (your|the|its) (usage |rate )?limit"
+                      r"|\blimit reached\b", re.I)
+
+
+def stopped_by_limit(last_message: str | None) -> bool:
+    """True when the agent's own last words say a usage limit stopped it. Only the opening of the message counts,
+    so a worker that built a rate limiter and mentions one in its summary is not mistaken for a stopped run."""
+    return bool(LIMIT_RE.search((last_message or "").strip()[:300]))
 
 
 MAX_RESUMES = 2
