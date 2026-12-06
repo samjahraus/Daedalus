@@ -20,7 +20,7 @@ Run Daedalus as `PYTHONIOENCODING=utf-8 uv run --project C:/Kalopsia/Daedalus/cl
 ## Loop
 
 1. Start where the pack and the nav nodes point; search only for what they don't tell you.
-2. Implement task by task. Run `daedalus verify BP-NNN fast` after each meaningful step. On failure, read the compacted errors, fix, rerun.
+2. Implement task by task. Run `daedalus verify BP-NNN fast` after each meaningful step. On failure, read the compacted errors, fix, rerun. On a spike, skip it: spike code sits outside the project build, so build and run it the way its Method says and record results in the worklog as you get them.
 3. When `fast` passes, write the worklog entry and the nav delta, then stop. The steerer runs the other tiers and the review.
 4. On a returned review, fix every `required` issue and note in the worklog how each was handled (fixed, or disputed with a reason).
 

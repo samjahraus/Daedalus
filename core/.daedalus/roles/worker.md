@@ -11,7 +11,7 @@ You implement one approved blueprint in the checkout Daedalus starts you in, on 
 ## Loop
 
 1. Read the context pack. Use the nav nodes and routes it names before searching.
-2. Implement task by task. Run `verify fast` after each meaningful step.
+2. Implement task by task. Run `verify fast` after each meaningful step. On a spike, skip it: spike code sits outside the project build, so build and run it the way its Method says and record the results in `worklog.md` as you get them.
 3. On failure, read the compacted errors, fix, rerun. Each run counts toward `max_verify_retries`.
 4. When `fast` passes you're done verifying: Daedalus runs the remaining tiers itself when you finish, outside your sandbox, and sends you any failures.
 5. Write `nav-delta.yaml` for every node your diff touches, and the worklog entry. Then stop: the CLI marks the blueprint `implemented`.

@@ -749,6 +749,17 @@ def run(ctx: Ctx, argv: list[str], ask=input, out=print) -> None:
         bp = state.get(repo, a.id)
         stage = "final" if bp.status == "accepted" else "review"    # the slow tiers wait until the review accepts
         tiers = (a.tiers + a.tier_opts) or ["fast"] + state.pending_tiers(repo, bp, repo.code_id(), stage)
+        if bp.is_spike and not a.record:
+            # the project's tiers build the project, which a spike's standalone code isn't part of; running them
+            # only fails, and each failure counts toward the retry cap
+            own = set(bp.lst("verify"))
+            skipped = [t for t in tiers if t not in own]
+            tiers = [t for t in tiers if t in own]
+            if skipped:
+                out(f"  {', '.join(skipped)}: skipped, {bp.id} is a spike outside the project build; run it the way "
+                    f"its Method says and record the results in worklog.md")
+            if not tiers:
+                return
         deferred = [t for t in tiers if t in (repo.config.get("on_demand_tiers") or [])]
         if deferred and not a.record:
             # a release check: the whole project, when the human asks; never one blueprint's run

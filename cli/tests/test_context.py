@@ -94,6 +94,17 @@ def test_notes_reach_the_worker_and_reviewer():
     assert "older notes left out" in block and f"note {packs.NOTES_MAX + 1}" in block and "Do not patch" not in block
 
 
+def test_spikes_skip_the_project_tiers():
+    from daedalus import scaffold
+    r = make_repo()
+    path = scaffold.create(r, "spike", "Try a renderer", risk="med")
+    sp = state.get(r, Path(path).parent.name.split("-")[0] + "-" + Path(path).parent.name.split("-")[1])
+    assert sp.is_spike and state.required_tiers(r, sp) == [] and state.required_tiers(r, sp, "review") == []
+    plain = roles.patch_blueprint(r, "Add a flag")
+    plain.meta["risk"] = "med"
+    assert state.required_tiers(r, plain) == sorted(set(r.config["verify_gates"].get("med", [])) - {"fast"})
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

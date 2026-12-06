@@ -193,6 +193,9 @@ def required_tiers(repo: Repo, bp: Blueprint, stage: str | None = None) -> list[
     "merge": the human tiers, which you check after the reviewer accepts and before merge, so you never look at
     code the review is about to send back. A `visual` blueprint also needs the project's `capture` tier when it
     has one (scripted screenshots the reviewer looks at)."""
+    if getattr(bp, "is_spike", False):
+        # spike code sits outside the project build and is never merged: only the tiers it lists itself apply
+        return sorted(set(bp.lst("verify")) - set(repo.config.get("on_demand_tiers") or []))
     tiers = set(bp.lst("verify")) | set(repo.config["verify_gates"].get(bp.risk, []))
     if "visual" in bp.tags:
         try:
