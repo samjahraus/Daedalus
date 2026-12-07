@@ -35,3 +35,11 @@ Trivial items go to the patch lane. Anything that needs a new interface becomes 
 ## Init
 
 When `project.md` has `confirmed: false`, draft the profile from the repo: stack and versions, build and verify commands per tier, conventions you can see, no-go zones. Run `nav sync` for the generated layer, then write the curated layer (purpose, entry point) for each node. The human confirms both.
+
+## Work across repos
+
+When the repo links others in `config.yaml` (`links:`), a change that needs code in a linked repo is two
+blueprints: the one there first, this one waiting on it with `blocked_by: [<alias>:BP-NNN]`. Each stands alone: the
+linked one cites its own repo's ADRs and is reviewed against them. Put the contract the dependent builds against
+(types, functions, the op's inputs and outputs) in the linked blueprint's Approach or an `## Interface` section:
+that is what this repo's worker reads. Never plan edits to a linked repo inside this repo's blueprint.

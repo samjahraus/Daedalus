@@ -171,9 +171,17 @@ def validate(bp: Blueprint) -> list[str]:
         errs.append(f"status '{bp.status}' is not a known status")
     if bp.risk not in ("low", "med", "high"):
         errs.append("risk must be low, med or high")
-    for key in ("blocked_by", "nav", "adrs", "verify", "intake"):
+    for key in ("blocked_by", "nav", "adrs", "verify", "intake", "for"):
         if key in bp.meta and bp.meta[key] is not None and not isinstance(bp.meta[key], list):
             errs.append(f"{key} must be a list")
+    if isinstance(bp.meta.get("blocked_by"), list):
+        from . import links
+        linked = [r for r in bp.lst("blocked_by") if links.is_linked(r)]
+        home = _repo_of(bp) if linked else None
+        for ref in linked:
+            err = links.ref_meta_ok(home, ref)
+            if err:
+                errs.append(err)
     if not bp.is_spike and not bp.is_patch and not bp.lst("nav"):
         errs.append("nav is empty: list every node this blueprint touches")
     if not bp.is_spike:
@@ -186,6 +194,14 @@ def validate(bp: Blueprint) -> list[str]:
                 and not re.search(r"(?m)^\s*-\s*\[[ x]\]\s*AC-\d+:?\s*\S", acs)):
             errs.append("acceptance criteria need labels: start each one '- [ ] AC-1: ...'")
     return errs
+
+
+def _repo_of(bp: Blueprint) -> Repo:
+    """The repo a blueprint lives in: the .daedalus folder above its work/ folder."""
+    for p in bp.dir.parents:
+        if p.name == "work" and (p.parent / "DAEDALUS.md").is_file():
+            return Repo.load(p.parent)
+    return Repo.find(bp.dir)
 
 
 def required_tiers(repo: Repo, bp: Blueprint, stage: str | None = None) -> list[str]:
@@ -224,9 +240,15 @@ def pending_tiers(repo: Repo, bp: Blueprint, code: str | None = None, stage: str
         if e.get("type") == "verify":
             last[e.get("tier")] = e
     pend = []
+    up = None
+    if code is not None:
+        from . import links
+        up = links.upstream_ids(repo, bp) or None
     for t in required_tiers(repo, bp, stage):
         e = last.get(t) or {}
         stale = code is not None and e.get("commit") not in (None, code)
+        if up and e.get("result") == "pass" and e.get("upstream") is not None and e.get("upstream") != up:
+            stale = True
         if e.get("result") != "pass" or stale:
             pend.append(t)
     return pend
@@ -248,8 +270,9 @@ def check_preconditions(repo: Repo, bp: Blueprint, target: str, by: str | None =
             if ameta.get("status") != "locked":
                 raise Refused(f"cites {adr}, which is '{ameta.get('status')}', not locked")
     elif target == "in_progress":
+        from . import links
         for dep in bp.lst("blocked_by"):
-            d = get(repo, dep)
+            d = links.resolve(repo, dep)[1] if links.is_linked(dep) else get(repo, dep)
             if d.status not in DONE_FOR_DEPS:
                 raise Refused(f"blocked by {dep}, which is '{d.status}'")
     elif target == "implemented":
@@ -267,7 +290,7 @@ def check_preconditions(repo: Repo, bp: Blueprint, target: str, by: str | None =
             owners = {getattr(nav.owner(nodes, str(f).replace("\\", "/")), "id", None) for f in changed}
             touched = set(bp.lst("nav")) if None in owners and not nodes else owners
             delta = (bp.dir / "nav-delta.yaml").read_text(encoding="utf-8")
-            missing = [n for n in bp.lst("nav") if n in touched
+            missing = [n for n in bp.lst("nav") if n in touched and ":" not in n
                        and not re.search(rf"(?m)^\s*-?\s*id:\s*{re.escape(n)}\s*$", delta)]
             if missing:
                 raise Refused(f"nav-delta.yaml has no entry for: {', '.join(missing)}")
@@ -293,6 +316,10 @@ def check_preconditions(repo: Repo, bp: Blueprint, target: str, by: str | None =
         pend = pending_tiers(repo, bp, None, "merge")
         if pend:
             raise Refused(f"your {' and '.join(pend)} check hasn't passed yet; do it before merging")
+        from . import links
+        why = links.merge_blockers(repo, bp)
+        if why:
+            raise Refused(f"{bp.id} can't be merged yet: " + "; ".join(why))
     elif target == "accepted" and (bp.status == "changes_requested" or (
             by == "you" and bp.status == "in_review"
             and ((bp.latest_review() or (0, {}, None))[1].get("verdict") != "accept"))):
@@ -389,6 +416,10 @@ def record_verify(repo: Repo, bp_id: str, tier: str, result: str, commit: str, b
         ev["note"] = note
     if captures:
         ev["captures"] = captures
+    from . import links
+    up = links.upstream_ids(repo, bp)
+    if up:
+        ev["upstream"] = up        # the linked repos' code this ran against: a later change there makes it stale
     bp.log(ev)
     msgs = []
     if result == "fail":
@@ -456,6 +487,10 @@ def next_step(repo: Repo, bp: Blueprint, all_status: dict[str, str], code: str |
     if st == "in_review":
         return "reviewer", f"/review {bp.id}"
     if st == "accepted":
+        from . import links
+        waiting = [r for r in links.linked_refs(bp) if all_status.get(r, links.status(repo, r)) != "merged"]
+        if waiting:
+            return "you", f"merge {', '.join(waiting)} in its repo first; then /merge {bp.id}"
         final = pending_tiers(repo, bp, repo.code_id(), "final")
         if final:
             return "cli", f"/verify {bp.id} {' '.join(final)}"

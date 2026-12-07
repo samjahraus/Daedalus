@@ -69,6 +69,12 @@ limits:
 # blueprint: the older gates on each blueprint: your approval, your visual check and your merge.
 flow: feature
 
+# Linked repos: neighbours this repo's blueprints can wait on (`blocked_by: [engine:BP-016]`). path is relative to
+# this repo's root; url is where `daedalus links --clone` gets it on a machine that doesn't have it yet.
+# links:
+#   engine: { path: ../Kalopsia_Engine, url: https://github.com/<you>/Kalopsia_Engine.git }
+links: {}
+
 # Who approves what. Merge always stays with you.
 # auto_if_from_intake: skip blueprint approval when the intake breakdown that produced it was approved.
 gates:

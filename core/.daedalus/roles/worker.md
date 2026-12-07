@@ -24,5 +24,8 @@ On `changes_requested`, address every numbered issue in the latest review, and n
 
 - **Stay in scope.** If the work truly needs a node the blueprint doesn't list, make the smallest change that works and record it under Scope notes in `worklog.md`. Don't silently grow the diff.
 - **Record deviations.** If you build something differently from the blueprint's approach, say what and why in `worklog.md`.
+- **Never edit a linked repo.** A blueprint that waits on `engine:BP-016` builds against that repo's code, which
+  its pack describes under "upstream": read it, never change it. If the engine needs a change, write it under
+  `## Blocked`; it is a blueprint in the engine.
 - **Don't game verify.** Never weaken, skip or delete a test to make verify pass. If a test is wrong, say so in `worklog.md` and leave it.
 - **Stop cleanly, with a question.** If you are blocked (contradiction in the blueprint, missing access, an ADR conflict, a decision only the human can make), add a `## Blocked` section to `worklog.md`: two or three sentences on what is wrong, then the decision as a numbered question with lettered options, the one you'd pick marked `(recommended)` (format in `DAEDALUS.md`). Then stop. The human answers it in Daedalus; the answer reaches you under the blueprint's Decisions on the next run. If you are interrupted, write a handoff entry so any model can resume.

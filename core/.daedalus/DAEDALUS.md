@@ -39,6 +39,13 @@ Caps come from `config.yaml` (`max_verify_retries`, `max_review_cycles`). Hittin
 - **Size rule.** If a reviewer can't judge the diff in one pass, split the blueprint.
 - **Contract first.** An epic's first blueprint lands the interfaces; later ones build against them.
 - **Dependencies.** `blocked_by` in frontmatter. A blueprint depending on an unmerged one branches from it.
+- **Across repos.** A repo names its neighbours in `config.yaml` (`links: {engine: {path: ../Kalopsia_Engine, url:
+  ...}}`), and a blueprint names another repo's blueprint as `engine:BP-016`, in `blocked_by` (and the other side
+  may say `for: [materia:BP-004]`). Each repo keeps its own blueprints; status is read live from the other repo. A
+  dependent starts once its linked blocker is accepted and builds against that repo as it is on disk; its checks
+  record the linked code they ran on, so a later change there makes them stale; it merges only after the linked
+  blocker is merged, and its commit names the linked commit (`Built-against:`). A worker never edits a linked
+  repo: that work is a blueprint there. `daedalus links` shows the links; `--clone` fetches a missing one.
 
 ## Knowledge
 

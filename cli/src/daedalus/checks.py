@@ -186,6 +186,31 @@ def precheck(repo: Repo, bp_id: str) -> list[Check]:
                      f"code is now {code}; stale tiers: " + ", ".join(f"{t}@{last[t].get('commit')}" for t in stale)
                      if stale else f"all gates ran on {code}"))
 
+    # linked repos: the worker never edits them, and the checks ran against the code that's there now
+    from . import links
+    if links.configured(repo) or links.linked_refs(bp):
+        edits = links.recorded_edits(bp)
+        still = {}
+        for alias, files in edits.items():
+            try:
+                other = links.linked(repo, alias)
+            except Refused:
+                continue
+            dirty = set(other.changed_files(None))
+            left = [f for f in files if f in dirty]
+            if left:
+                still[alias] = left
+        out.append(Check("linked repos untouched", not still,
+                         "edited by this blueprint's worker, still changed: " + "; ".join(
+                             f"{a}: {', '.join(f)}" for a, f in still.items())
+                         + ". Undo them; that work belongs in a blueprint in that repo" if still
+                         else "no edits in linked repos"))
+    if links.linked_refs(bp):
+        moved = links.moved_since_verify(repo, bp)
+        out.append(Check("verified against the linked code now", not moved,
+                         f"{' and '.join(moved)} changed since the last verify; run it again" if moved
+                         else "the linked repos are as they were when it was verified"))
+
     # acceptance criteria exist and are checkable-looking
     acs = re.findall(r"(?m)^\s*-\s*\[[ x]\]\s*(AC-\d+)", section(bp.text, "Acceptance criteria"))
     if not bp.is_spike:

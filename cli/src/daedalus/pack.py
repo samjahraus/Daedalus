@@ -148,7 +148,16 @@ def build(repo: Repo, role: str, bp: Blueprint | None = None, extra: list[tuple[
         if "visual" in bp.tags:
             pack.add(4, "visual.md (how this project is checked by eye)", _read(repo.root / "visual.md")
                      or "(no .daedalus/visual.md yet: describe how to capture this change in your worklog)")
-        nodes = bp.lst("nav")
+        from . import links
+        if role in ("worker", "reviewer", "architect"):
+            for ref in links.linked_refs(bp):
+                pack.add(4, f"upstream {ref} (a linked repo's blueprint this one builds on)",
+                         links.upstream_block(repo, ref))
+        linked_nodes = [n for n in bp.lst("nav") if ":" in n]
+        for n in linked_nodes:
+            pack.add(4, f"nav node {n} (a linked repo's; read-only)", links.linked_node(repo, n)
+                     or f"(missing node: {n})")
+        nodes = [n for n in bp.lst("nav") if ":" not in n]
         for n in nodes:
             pack.add(4, f"nav node {n}", _nav_node(repo, n) or f"(missing node: {n})")
         files = [f for n in nodes for f in node_files(repo, n)]

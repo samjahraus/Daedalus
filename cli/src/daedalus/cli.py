@@ -8,7 +8,7 @@ import shlex
 import sys
 from pathlib import Path
 
-from . import __version__, checks, events, nav, pack as packs, proxy, roles, scaffold, state, ui, verify
+from . import __version__, checks, events, links, nav, pack as packs, proxy, roles, scaffold, state, ui, verify
 from rich.text import Text
 
 from .repo import Refused, Repo, read_doc, section, strip_comments
@@ -26,7 +26,7 @@ class Ctx:
 def classify(repo: Repo, show_all: bool = False) -> list[tuple[str, list[dict]]]:
     """The inbox as data: (section, items). Both the board and the plain inbox draw from this."""
     bps = state.all_blueprints(repo)
-    status_of = {b.id: b.status for b in bps}
+    status_of = links.status_map(repo, bps)
     code = repo.code_id() if any(b.status in ("in_progress", "implemented", "in_review") for b in bps) else None
     secs: dict[str, list[dict]] = {"NEEDS YOU": [], "IN FLIGHT": [], "READY": [], "OTHER": []}
     for b in bps:
@@ -47,7 +47,8 @@ def classify(repo: Repo, show_all: bool = False) -> list[tuple[str, list[dict]]]
         elif b.status == "approved":
             blockers = [x for x in b.lst("blocked_by") if status_of.get(x) not in state.DONE_FOR_DEPS]
             if blockers:
-                item["hint"] = f"blocked by {', '.join(blockers)}"
+                item["hint"] = "blocked by " + ", ".join(links.describe_ref(repo, x) if ":" in x else x
+                                                          for x in blockers)
                 secs["OTHER"].append(item)
             else:
                 item["hint"] = nxt[1] if nxt else ""
@@ -254,8 +255,9 @@ def approval_view(repo: Repo, bp: state.Blueprint) -> str:
     nodes = bp.lst("nav")
     lines = [f"{bp.id}  {bp.meta.get('title')}",
              f"  risk {bp.risk}   nav {', '.join(nodes) or '-'}   ADRs {', '.join(bp.lst('adrs')) or '-'}",
-             f"  verify {', '.join(state.required_tiers(repo, bp)) or '-'}   blocked_by {', '.join(bp.lst('blocked_by')) or '-'}",
+             f"  verify {', '.join(state.required_tiers(repo, bp)) or '-'}   blocked_by {', '.join(links.describe_ref(repo, x) if ':' in x else x for x in bp.lst('blocked_by')) or '-'}",
              f"  downstream at risk: {', '.join(nav.impact(repo, nodes)) or 'none'}",
+             *([f"  for: {', '.join(links.describe_ref(repo, x) for x in bp.lst('for'))}"] if bp.lst("for") else []),
              f"  runs on: {roles.route_summary(repo, bp)}"]
     acs = [l.strip() for l in section(bp.text, "Acceptance criteria").splitlines() if l.strip().startswith("- [")]
     if acs:
@@ -282,7 +284,7 @@ def resume_view(repo: Repo, bp: state.Blueprint) -> str:
     rev = bp.latest_review()
     if rev:
         lines.append(f"  latest review: review-{rev[0]}.md ({rev[1].get('verdict')})")
-    nxt = state.next_step(repo, bp, {b.id: b.status for b in state.all_blueprints(repo)},
+    nxt = state.next_step(repo, bp, links.status_map(repo),
                           repo.code_id() if bp.status == "implemented" else None)
     if nxt:
         lines.append(f"  next ({nxt[0]}): {nxt[1]}")
@@ -647,6 +649,10 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("resume", help="where a blueprint stands and what's next")
     s.add_argument("id")
 
+    s = sub.add_parser("links", help="the linked repos (config.yaml links): where each is, its git remote; "
+                                     "--clone fetches the missing ones")
+    s.add_argument("--clone", action="store_true", help="clone each missing linked repo from its url (asks first)")
+    s.add_argument("--yes", action="store_true", help="with --clone: don't ask")
     s = sub.add_parser("doctor", help="check git, the agent CLIs and logins, rtk and the verify programs")
     s.add_argument("--login", action="store_true", help="also make one tiny call per agent CLI to prove the login")
 
@@ -798,6 +804,18 @@ def run(ctx: Ctx, argv: list[str], ask=input, out=print) -> None:
         else:
             from . import dash
             out(dash.create(repo, " ".join(a.message), ask, out))
+    elif cmd == "links":
+        if a.clone:
+            done = links.clone_missing(repo, None if a.yes else ask, out)
+            out("\n".join(done) or "nothing cloned")
+        rows = links.link_rows(repo)
+        if not rows:
+            out("no linked repos (add `links:` to .daedalus/config.yaml, e.g. engine: {path: ../Kalopsia_Engine, "
+                "url: https://github.com/<you>/Kalopsia_Engine.git})")
+        for r in rows:
+            where = (f"{r['path']}  on {r['branch'] or '?'}" if r["here"] else f"{r['path']}  (not here)")
+            out(f"{r['alias']:<10} {where}  url {r['url'] or '-'}"
+                + "".join(f"\n           ! {p}" for p in r["problems"]))
     elif cmd == "doctor":
         from . import doctor
         results = doctor.checks(repo, a.login)
@@ -890,7 +908,7 @@ def run(ctx: Ctx, argv: list[str], ask=input, out=print) -> None:
 
 # ---------- shell ----------
 
-COMMANDS = ["execute", "plan", "patch", "doctor", "status", "metrics", "new", "approve", "mark", "note", "call", "verify", "work", "review", "create", "draft",
+COMMANDS = ["execute", "plan", "patch", "doctor", "links", "status", "metrics", "new", "approve", "mark", "note", "call", "verify", "work", "review", "create", "draft",
             "init", "merge", "push", "cleanup", "requeue", "btw", "precheck", "pack", "nav", "resume", "watch", "replay", "proxy", "run", "record", "help", "quit"]
 
 

@@ -8,7 +8,7 @@ Nothing here decides anything the CLI wouldn't let you decide by hand.
 """
 from __future__ import annotations
 
-from . import feature, live, roles, state, verify
+from . import feature, links, live, roles, state, verify
 from .repo import Refused, Repo
 
 MAX_STEPS = 24
@@ -37,6 +37,10 @@ def run(repo: Repo, bp_id: str, out=print, proxy_override: str | None = None) ->
                 return _stop(repo, bp_id, f"{bp_id} is escalated to you; see `daedalus resume {bp_id}`",
                              needs_you=True)
             if st == "accepted":
+                held = links.merge_blockers(repo, bp)
+                if held:     # linked work merges first (its own repo, its own run)
+                    return _stop(repo, bp_id, f"{bp_id} is accepted and waits to merge: " + "; ".join(held),
+                                 needs_you=True)
                 final = state.pending_tiers(repo, bp, repo.code_id(), "final")
                 if final:     # the slow ones, once, now that the review won't send the code back
                     live.set_loop(repo, bp_id, f"verify {' '.join(final)}")
@@ -127,7 +131,7 @@ def _no_ask(prompt: str) -> str:
 def _stop(repo: Repo, bp_id: str, why: str, needs_you: bool = False) -> str:
     live.set_loop(repo, bp_id, "needs you" if needs_you else "stopped", done=True, note=why)
     bp = state.get(repo, bp_id)
-    n = state.next_step(repo, bp, {b.id: b.status for b in state.all_blueprints(repo)},
+    n = state.next_step(repo, bp, links.status_map(repo),
                         repo.code_id() if bp.status == "implemented" else None)
     tail = f"\nnext ({n[0]}): {n[1]}" if n else ""
     return ("NEEDS YOU: " if needs_you else "STOPPED: ") + why + tail

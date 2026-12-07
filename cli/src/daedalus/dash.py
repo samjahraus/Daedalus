@@ -20,7 +20,7 @@ from rich.text import Text
 
 from rich.markdown import Markdown
 
-from . import feature, live, loop, questions, roles, state, ui, verify
+from . import feature, links, live, loop, questions, roles, state, ui, verify
 from .repo import Refused, Repo, read_doc, section, set_field, strip_comments
 
 ID_RE = re.compile(r"^(BP|INTAKE)-\d+$", re.I)
@@ -56,7 +56,8 @@ def describe(repo: Repo, b: state.Blueprint, status_of: dict, running: str | Non
     if st == "approved":
         waiting = [x for x in b.lst("blocked_by") if status_of.get(x) not in state.DONE_FOR_DEPS]
         if waiting:
-            return _d("Waiting", "dim", f"on {', '.join(waiting)}", "later")
+            return _d("Waiting", "dim", "on " + ", ".join(links.describe_ref(repo, x) if ":" in x else x
+                                                         for x in waiting), "later")
         holder = checkout_holder(repo, b, status_of)
         if holder:
             return _d("Planned", "cyan", f"starts after {holder} is merged (one checkout)", "ready")
@@ -76,6 +77,9 @@ def describe(repo: Repo, b: state.Blueprint, status_of: dict, running: str | Non
     if st == "escalated":
         return _d("Blocked", "bold red", _block_reason(b), "needs")
     if st == "accepted":
+        held = links.merge_blockers(repo, b)
+        if held:
+            return _d("Accepted", "bright_blue", f"merges after its linked work: {held[0]}", "later")
         final = state.pending_tiers(repo, b, repo.code_id(), "final")
         if final:
             return _d("Accepted", "bright_blue", f"reviewer accepted it; {' and '.join(final)} verify runs next "
@@ -182,10 +186,25 @@ def recent(repo: Repo, n: int = 6) -> list[tuple[str, str, str]]:
     return items[:n]
 
 
+def linked_lines(repo: Repo) -> list[str]:
+    """One line per linked repo: where it is, its open blueprints, whether a run is going there."""
+    out = []
+    for alias in links.configured(repo):
+        try:
+            other = links.linked(repo, alias)
+        except Refused as e:
+            out.append(f"{alias}: {e}")
+            continue
+        n = sum(1 for b in state.all_blueprints(other) if b.status not in ("merged", "abandoned"))
+        run = running_bp(other)
+        out.append(f"{alias}: {other.top.name}, {n} open" + (f", running {run}" if run else ""))
+    return out
+
+
 def dashboard(repo: Repo, width: int | None = None):
     from rich.console import Group
     bps = state.all_blueprints(repo)
-    status_of = {b.id: b.status for b in bps}
+    status_of = links.status_map(repo, bps)
     run = running_bp(repo)
     rows = []
     for b in bps:
@@ -199,6 +218,8 @@ def dashboard(repo: Repo, width: int | None = None):
     parts = [Text.assemble(("daedalus", "bold cyan"), ("  " + repo.top.name, "dim"), ("   " + gl if gl else "", "dim"))]
     if run:
         parts.append(Text.assemble(("Now  ", "dim"), (f"{run}  {_loop_phase(repo)}", "bold bright_cyan")))
+    for line in linked_lines(repo):
+        parts.append(Text.assemble(("Linked  ", "dim"), (line, "dim")))
     intakes = [p for p in sorted((repo.root / "work").glob("INTAKE-*.md")) if read_doc(p)[0].get("status") != "closed"]
     if rows or intakes:
         # ids and statuses never shrink; the title and the why share what's left (Rich's ratio columns drop whole
@@ -354,7 +375,7 @@ def _header(repo: Repo, b: state.Blueprint, d: dict) -> None:
 
 def open_blueprint(repo: Repo, b: state.Blueprint, ask, out, during_execute: bool = False,
                    asked_architect: bool = False) -> str:
-    status_of = {x.id: x.status for x in state.all_blueprints(repo)}
+    status_of = links.status_map(repo)
     d = describe(repo, b, status_of, running_bp(repo))
     _header(repo, b, d)
     st = b.status
@@ -756,7 +777,7 @@ def checkout_holder(repo: Repo, b: state.Blueprint, status_of: dict) -> str | No
     if b.status != "approved" or (repo.config.get("limits") or {}).get("one_at_a_time") is False:
         return None
     for i, s in sorted(status_of.items()):
-        if i == b.id or s not in UNMERGED:
+        if i == b.id or ":" in i or s not in UNMERGED:     # a linked repo's blueprint holds its own checkout
             continue
         if s == "escalated":
             # stopped and waiting on you: it holds the checkout only if its worker's edits are still there
@@ -770,6 +791,8 @@ def checkout_holder(repo: Repo, b: state.Blueprint, status_of: dict) -> str | No
 
 def runnable(repo: Repo, b: state.Blueprint, status_of: dict) -> bool:
     if b.status == "accepted" and not b.hand_edited:
+        if links.merge_blockers(repo, b):
+            return False               # its linked work merges first, in that repo
         # the run still has work on it: commit it locally (feature flow), or its slow final tiers
         return feature.on(repo) or bool(state.pending_tiers(repo, b, repo.code_id(), "final"))
     if b.hand_edited or b.status not in ("approved", "in_progress", "changes_requested", "implemented", "in_review"):
@@ -797,7 +820,7 @@ def execute(repo: Repo, bp_id: str | None, ask, out, only: list[str] | None = No
     done = []
     for _ in range(20):
         bps = state.all_blueprints(repo)
-        status_of = {b.id: b.status for b in bps}
+        status_of = links.status_map(repo, bps)
         if bp_id:
             todo = [b for b in bps if b.id == state.get(repo, bp_id).id and runnable(repo, b, status_of)]
         else:
@@ -817,7 +840,7 @@ def execute(repo: Repo, bp_id: str | None, ask, out, only: list[str] | None = No
             nb = state.get(repo, b.id)
             # go round again only if your answer moved it: otherwise the same stop comes straight back
             moved = len(nb.events()) != len(ob.events()) or nb.status != ob.status
-            if moved and runnable(repo, nb, {x.id: x.status for x in state.all_blueprints(repo)}):
+            if moved and runnable(repo, nb, links.status_map(repo)):
                 continue
         done.append(b.id)
         if bp_id:
@@ -857,7 +880,7 @@ def start_background(repo: Repo, bp_id: str | None, argv: list[str] | None = Non
     if cur and live._alive(cur.get("pid")):
         return f"✗ already running in the background ({cur.get('what')}); it shows here when it's done"
     if argv is None:
-        status_of = {b.id: b.status for b in state.all_blueprints(repo)}
+        status_of = links.status_map(repo)
         todo = ([state.get(repo, bp_id)] if bp_id else state.all_blueprints(repo))
         if not any(runnable(repo, b, status_of) or b.status == "accepted" for b in todo):
             return nothing_runs_because(repo, bp_id)
@@ -927,7 +950,7 @@ def stop_background(repo: Repo) -> str:
 def nothing_runs_because(repo: Repo, bp_id: str | None = None) -> str:
     """Why /execute found nothing to run, item by item, instead of a bare 'nothing planned'."""
     bps = state.all_blueprints(repo)
-    status_of = {b.id: b.status for b in bps}
+    status_of = links.status_map(repo, bps)
     running = running_bp(repo)
     if bp_id:
         bps = [b for b in bps if b.id == state.get(repo, bp_id).id]
@@ -1008,7 +1031,7 @@ _DISPATCH: dict[str, str] = {}     # repo -> the dispatch session, so "and the o
 def board_text(repo: Repo) -> str:
     """The board as plain lines for the architect: what the dashboard shows, plus what's waiting on the human."""
     bps = state.all_blueprints(repo)
-    status_of = {b.id: b.status for b in bps}
+    status_of = links.status_map(repo, bps)
     run = running_bp(repo)
     lines = []
     for p in sorted((repo.root / "work").glob("INTAKE-*.md")):
@@ -1059,7 +1082,7 @@ def waiting_on_you(repo: Repo) -> list[str]:
         if meta.get("status") != "closed" and (questions.parse(text) or meta.get("status") in ("draft", "approved")):
             out.append("-".join(p.stem.split("-")[:2]))
     bps = state.all_blueprints(repo)
-    status_of = {b.id: b.status for b in bps}
+    status_of = links.status_map(repo, bps)
     run = running_bp(repo)
     out += [b.id for b in bps if describe(repo, b, status_of, run)["group"] == "needs"]
     return out
@@ -1148,7 +1171,7 @@ def for_you(repo: Repo, msg: str = "") -> "Panel | None":
         for q in asks:
             body.append(f"  ? {q.text}\n", style="yellow")
     bps = state.all_blueprints(repo)
-    status_of = {x.id: x.status for x in bps}
+    status_of = links.status_map(repo, bps)
     run = running_bp(repo)
     waiting = []
     for p in sorted((repo.root / "work").glob("INTAKE-*.md")):
@@ -1329,7 +1352,7 @@ def do_action(repo: Repo, a: dict, ask, out, command=None) -> str:
     if do == "show":
         if b is None:
             return open_item(repo, ident, ask, out)
-        status_of = {x.id: x.status for x in state.all_blueprints(repo)}
+        status_of = links.status_map(repo)
         _header(repo, b, describe(repo, b, status_of, running_bp(repo)))
         out(_summary(b, repo))
         return ""

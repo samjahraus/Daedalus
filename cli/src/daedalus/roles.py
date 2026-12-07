@@ -12,7 +12,7 @@ from pathlib import Path
 
 import yaml
 
-from . import checks, events, feature, harness, live, nav, pack as packs, proxy, scaffold, state, ui, windows
+from . import checks, events, feature, harness, links, live, nav, pack as packs, proxy, scaffold, state, ui, windows
 from .repo import Refused, Repo, read_doc, section, set_field, strip_comments
 
 EFFORT_STEPS = ["low", "medium", "high", "xhigh", "max"]
@@ -461,7 +461,7 @@ def card(repo: Repo, bp: state.Blueprint | None, role: str, res, outcome: str, o
         log = bp.dir / "worklog.md"
         if log.is_file():
             blocked = section(strip_comments(log.read_text(encoding="utf-8")), "Blocked")
-        n = state.next_step(repo, bp, {b.id: b.status for b in state.all_blueprints(repo)},
+        n = state.next_step(repo, bp, links.status_map(repo),
                             repo.code_id() if bp.status == "implemented" else None)
         nxt = n[1] if n else None
     title = f"{bp.id}  {bp.meta.get('title', '')}" if bp else role
@@ -544,6 +544,7 @@ def work(repo: Repo, bp_id: str, interactive: bool = False, dry_run: bool = Fals
     folder = rel(repo, bp.dir)
     blocked_before = _is_blocked(bp)
     before = dirty_now(repo)
+    linked_before = links.snapshot(repo)     # a worker may never edit a linked repo: see what the run changes there
     prompt = (f"You are the Daedalus worker for {bp.id}. Read the context pack at {rel(repo, path)} in full before "
               f"anything else. The files the blueprint names are in it as they are now: don't re-read those, only "
               f"files it doesn't include. Implement the blueprint following your role file. Work in this checkout on the "
@@ -617,6 +618,12 @@ def work(repo: Repo, bp_id: str, interactive: bool = False, dry_run: bool = Fals
             msg, ok = f"{bp.id}: implemented", True
         except Refused as e:
             msg, ok = f"{bp.id}: still in_progress ({e})", False
+    elsewhere = links.edits_since(repo, linked_before)
+    if elsewhere:
+        bp.log({"type": "linked_edits", "by": "worker", "edits": elsewhere})
+        msg += (". It also edited a linked repo (" + "; ".join(f"{a}: {', '.join(f[:4])}" for a, f in elsewhere.items())
+                + "): that belongs in a blueprint there, and precheck fails until it's undone")
+        ok = False
     card(repo, bp, "worker", res, msg, ok, before)
     return msg
 
@@ -1394,6 +1401,10 @@ def merge(repo: Repo, bp_id: str, out=print, push: bool | None = None, leave_out
     bp = state.get(repo, bp_id)
     if bp.status != "accepted":
         raise Refused(f"{bp.id} is '{bp.status}'; only accepted blueprints merge")
+    from . import links
+    why = links.merge_blockers(repo, bp)
+    if why:       # before the nav delta is applied, so a refused merge changes nothing
+        raise Refused(f"{bp.id} can't be merged yet: " + "; ".join(why))
     applied = apply_nav_delta(repo, bp)
     state.transition(repo, bp.id, "merged", by)
     msg = f"{bp.id}: merged. Nav delta applied: {applied or 'nothing to apply'}."

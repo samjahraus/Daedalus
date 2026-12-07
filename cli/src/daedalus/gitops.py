@@ -10,6 +10,7 @@ human or an AI session driving Daedalus can run it without a prompt; `git:` in c
 """
 from __future__ import annotations
 
+import re
 import time
 
 from . import state
@@ -76,6 +77,8 @@ def commit_message(repo: Repo, bp: state.Blueprint) -> str:
     if over:
         lines.append(f"Review overruled: {over.get('note') or 'no note'}")
     lines.append(f"Daedalus-Blueprint: {bp.id}")
+    from . import links
+    lines += links.built_against(repo, bp)     # the linked commit this was built against: what a release pins
     return "\n".join(lines) + "\n"
 
 
@@ -108,6 +111,24 @@ def ahead(repo: Repo) -> int | None:
     return int(n) if n.isdigit() else None
 
 
+def unpushed_upstream(repo: Repo) -> list[str]:
+    """`Built-against: engine@abc1234` trailers in the commits about to be pushed whose linked commit isn't on any
+    remote branch of that repo yet: pushing them first would leave a pin nobody else can fetch."""
+    from . import links
+    up = repo.git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}", check=False)
+    rng = f"{up}..HEAD" if up and "fatal" not in up else "HEAD"
+    body = repo.git("log", "--format=%B", rng, check=False)
+    out = []
+    for alias, sha, ref in re.findall(r"(?m)^Built-against: ([\w-]+)@(\w+) \(([^)]*)\)", body):
+        try:
+            other = links.linked(repo, alias)
+        except Refused:
+            continue
+        if not other.git("branch", "-r", "--contains", sha, check=False).strip():
+            out.append(f"{alias}@{sha} ({ref})")
+    return sorted(set(out))
+
+
 def push(repo: Repo) -> str:
     """Push the current branch (never forced). Sets the upstream the first time."""
     if not repo.is_git():
@@ -124,6 +145,10 @@ def push(repo: Repo) -> str:
     n = ahead(repo)
     if n == 0:
         return f"{b} is up to date on {remote}"
+    unpushed = unpushed_upstream(repo)
+    if unpushed:
+        raise Refused("these commits name linked commits that aren't pushed yet: " + "; ".join(unpushed)
+                      + ". Push that repo first (`daedalus push` there), then here")
     args = ["push", "-u", remote, b] if n is None else ["push", remote, b]
     repo.git(*args)
     return f"pushed {b} to {remote}" + (f" ({n} commit{'s' if n != 1 else ''})" if n else " (new branch)")

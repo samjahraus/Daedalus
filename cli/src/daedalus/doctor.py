@@ -88,12 +88,39 @@ def checks(repo: Repo | None, login: bool = False) -> list[Check]:
             out.append(_tool("headroom", "a role has proxy: headroom or ab", "uv tool install headroom-ai"))
         out += _verify_programs(repo)
         out += _lean_keep(repo)
+        out += _links(repo)
         pm = repo.root / "project.md"
         confirmed = pm.is_file() and re.search(r"(?m)^confirmed:\s*true", pm.read_text(encoding="utf-8"))
         out.append(Check("project.md", "ok" if confirmed else "warn",
                          "confirmed" if confirmed else "not confirmed yet",
                          "" if confirmed else "review .daedalus/project.md, then set confirmed: true"))
     return out
+
+
+def _links(repo: Repo) -> list[Check]:
+    """Linked repos are here, are git repos with a .daedalus/, name a url to clone from; every cross-repo reference
+    resolves."""
+    from . import links
+    out = []
+    for r in links.link_rows(repo):
+        if not r["here"] or not r["git"] or not r["daedalus"]:
+            out.append(Check(f"link {r['alias']}", "fail", r["path"], "; ".join(r["problems"])))
+        elif r["problems"]:
+            out.append(Check(f"link {r['alias']}", "warn", r["path"], "; ".join(r["problems"])))
+        else:
+            out.append(Check(f"link {r['alias']}", "ok", f"{r['path']} on {r['branch'] or '?'}"))
+    probs = links.reference_problems(repo) if links.configured(repo) or _any_linked(repo) else []
+    if probs:
+        out.append(Check("cross-repo references", "fail", "; ".join(probs[:6]),
+                         "fix blocked_by / for in those blueprints, or the links in config.yaml"))
+    elif links.configured(repo):
+        out.append(Check("cross-repo references", "ok", "every linked blueprint resolves"))
+    return out
+
+
+def _any_linked(repo: Repo) -> bool:
+    from . import links, state
+    return any(links.linked_refs(b) or b.lst("for") for b in state.all_blueprints(repo))
 
 
 def _lean_keep(repo: Repo) -> list[Check]:

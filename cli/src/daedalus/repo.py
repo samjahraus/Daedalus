@@ -32,6 +32,7 @@ DEFAULT_CONFIG = {
     "warnings_fail": [],
     "pack_budgets": {"core": 6000, "project": 4000, "blueprint": 20000, "call": 40000, "files": 8000},
     "base_branch": "main",
+    "links": {},                    # linked repos: alias -> {path, url} (proposals/cross-repo-blueprints.md)
     "nav": {"cover": ["**/*.cpp", "**/*.h", "**/*.cs", "**/*.usf", "**/*.ush", "**/*.py", "**/*.ts",
                       "**/*.js", "**/*.rs", "**/*.go", "*.uplugin", "scripts/*.ps1"],
             "ignore": [".daedalus/**", "Intermediate/**", "Binaries/**", "Saved/**", "DerivedDataCache/**",

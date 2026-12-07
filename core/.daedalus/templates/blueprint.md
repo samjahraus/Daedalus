@@ -5,7 +5,7 @@ epic: none
 status: draft
 risk: low
 tags: []             # [visual] when it's judged by how it looks: raises risk to high, adds captures
-blocked_by: []
+blocked_by: []       # BP-NNN here, or alias:BP-NNN in a linked repo (config.yaml links)
 intake: []
 nav: []
 adrs: []
