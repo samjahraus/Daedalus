@@ -31,6 +31,11 @@ SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
 # ---------- small formatters ----------
 
+
+def plain(con, text: str) -> None:
+    """Agent and tool text (paths, regexes with brackets, callstacks): printed as is, never parsed as rich markup."""
+    con.print(text, markup=False, highlight=False)
+
 def tok(n: int | None) -> str:
     n = int(n or 0)
     if n >= 1_000_000:
@@ -187,7 +192,7 @@ class RunView:
             self.live = Live(self, console=self.con, refresh_per_second=8, transient=False)
             self.live.start()
         else:
-            self.con.print(f"{self.title}  ({self.who})")
+            plain(self.con, f"{self.title}  ({self.who})")
         return self
 
     def __exit__(self, *exc):
@@ -203,13 +208,13 @@ class RunView:
         if self.live:
             return   # the live panel re-reads the run on every refresh
         if act.kind == "say" and self.say:
-            self.con.print(f"  » {first_line(act.text, 200)}")
+            plain(self.con, f"  » {first_line(act.text, 200)}")
         elif act.kind == "step_done":
             for r in self.run.snapshot():
                 if r.key == act.key:
                     self._plain_row(r)
         elif act.kind == "error":
-            self.con.print(f"  ! {act.text}")
+            plain(self.con, f"  ! {act.text}")
 
     def _plain_row(self, r: Row, final: bool = False) -> None:
         if id(r) in self._printed or (r.status == "run" and not final):
@@ -218,7 +223,7 @@ class RunView:
         mark = {"ok": "ok", "fail": "FAIL", "run": ".."}[r.status]
         delta = f" +{r.added or 0} -{r.removed or 0}" if (r.added or r.removed) else ""
         flag = f"  [{r.flag}]" if r.flag else ""
-        self.con.print(f"  {mark:>4} {r.verb:<6} {r.target}{delta}{flag}" + (f"  {r.extra}" if r.extra else ""))
+        plain(self.con, f"  {mark:>4} {r.verb:<6} {r.target}{delta}{flag}" + (f"  {r.extra}" if r.extra else ""))
 
     # ----- drawing -----
     def __rich__(self):
@@ -445,7 +450,7 @@ class VerifyView:
         now = time.time()
         self.state[i].update(status="run", t0=now, last=now)
         if not self.live:
-            self.con.print(f"  [{i + 1}/{len(self.steps)}] {self.steps[i][0]}: {self.steps[i][1][:100]}")
+            plain(self.con, f"  [{i + 1}/{len(self.steps)}] {self.steps[i][0]}: {self.steps[i][1][:100]}")
             import threading
 
             def beat():
@@ -456,7 +461,7 @@ class VerifyView:
                     if s["status"] == "run" and t - s.get("beat", s["t0"]) >= self.HEARTBEAT_S:
                         s["beat"] = t
                         quiet = t - s["last"]
-                        self.con.print(f"        still running ({clock(t - s['t0'])}"
+                        plain(self.con, f"        still running ({clock(t - s['t0'])}"
                                        + (f", no output for {clock(quiet)})" if quiet >= self.QUIET_S else ")"))
             threading.Thread(target=beat, daemon=True).start()
 
@@ -469,13 +474,13 @@ class VerifyView:
         for f in found:
             self.findings.append(f)
             if not self.live:
-                self.con.print(f"        {f.severity}: {f.render()}")
+                plain(self.con, f"        {f.severity}: {f.render()}")
 
     def end(self, i: int, code: int) -> None:
         s = self.state[i]
         s.update(status="ok" if code == 0 else "fail", t1=time.time(), code=code)
         if not self.live:
-            self.con.print(f"        {'ok' if code == 0 else 'FAIL'} (exit {code}, {clock(s['t1'] - s['t0'])}, "
+            plain(self.con, f"        {'ok' if code == 0 else 'FAIL'} (exit {code}, {clock(s['t1'] - s['t0'])}, "
                            f"{s['lines']} lines)")
 
     def __rich__(self):

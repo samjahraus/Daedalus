@@ -205,6 +205,14 @@ def test_metrics_views_render():
     assert "184.2k" in text and "orient" in text and "1 agent calls" in text
 
 
+
+def test_plain_progress_never_parses_markup():
+    import io
+    from rich.console import Console
+    buf = io.StringIO()
+    ui.plain(Console(file=buf, width=200), r"regex [/\] and [bold] stay literal")
+    assert r"[/\]" in buf.getvalue() and "[bold]" in buf.getvalue(), buf.getvalue()
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

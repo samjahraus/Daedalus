@@ -780,6 +780,9 @@ def open_handoff(bp: state.Blueprint) -> str | None:
 def review(repo: Repo, bp_id: str, dry_run: bool = False, over_budget: bool = False, out=print,
            proxy_override: str | None = None, anyway: bool = False) -> str:
     bp = state.get(repo, bp_id)
+    # a subagent worker (the steerer's) never passes through run_role's repair: fix its records here
+    for name in fix_encoding(bp.dir):
+        out(f"  note: re-saved {name} as UTF-8 (a line was in the Windows codepage)")
     if bp.status == "implemented":
         results = checks.precheck(repo, bp.id)
         out(checks.render(results))
