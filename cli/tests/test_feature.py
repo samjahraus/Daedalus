@@ -159,3 +159,14 @@ if __name__ == "__main__":
         if name.startswith("test_") and callable(fn):
             fn()
             print(f"ok {name}")
+
+
+def test_a_named_folder_covers_its_files():
+    from daedalus import checks
+    note = "- `crates/kalopsia-io/**` is a new crate; `crates/kalopsia-assets` too; `tools/gen/`"
+    assert checks.dir_named_in(note, "crates/kalopsia-io/src/exr_io.rs")
+    assert checks.dir_named_in(note, "crates/kalopsia-io/tests/common/mod.rs")
+    assert checks.dir_named_in(note, "crates/kalopsia-assets/src/lib.rs")
+    assert checks.dir_named_in(note, "tools/gen/a.py")
+    assert not checks.dir_named_in(note, "crates/kalopsia-gpu/src/image.rs")
+    assert not checks.dir_named_in("see crates and things", "crates/x.rs")

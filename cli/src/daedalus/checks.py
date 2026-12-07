@@ -54,6 +54,17 @@ def _by_folder(files: list[str], show: int = 5) -> str:
     return ", ".join(parts) + (f", and {len(folders) - show} more places" if len(folders) > show else "")
 
 
+def dir_named_in(text: str, path: str) -> bool:
+    """A folder named as a whole (`crates/io/**`, `crates/io/`, or `crates/io` in backticks) covers every file under
+    it, so a new crate needs one scope note, not one per file."""
+    parts = path.split("/")[:-1]
+    for i in range(len(parts), 0, -1):
+        d = "/".join(parts[:i])
+        if f"{d}/**" in text or f"`{d}/`" in text or f"`{d}`" in text:
+            return True
+    return False
+
+
 def named_in(bp_text: str, path: str) -> bool:
     """The blueprint asks for this file by name, so it's in scope even when no nav node covers it yet (a new
     header, a source image). `T_BostonIvy_Roll` also matches a list written as "`T_BostonIvy_BC`, ..., `_Roll`"."""
@@ -125,11 +136,11 @@ def precheck(repo: Repo, bp_id: str) -> list[Check]:
         o = nav.owner(nodes, f)
         if o:
             touched_nodes.add(o.id)
-        if (o and o.id in listed) or (not o and named_in(bp.text, f)):
+        if (o and o.id in listed) or (not o and (named_in(bp.text, f) or dir_named_in(bp.text, f))):
             continue
         where = f"node {o.id}" if o else "no node"
         out_of_scope.append(f"{f} ({where})")
-        if f not in worklog and f.rsplit("/", 1)[-1] not in worklog:
+        if f not in worklog and f.rsplit("/", 1)[-1] not in worklog and not dir_named_in(worklog, f):
             unexplained.append(f"{f} ({where})")
     detail = (f"{len(touched)} files changed vs {base or 'HEAD'}; "
               + (f"outside scope without a worklog scope note: {', '.join(unexplained)}" if unexplained
