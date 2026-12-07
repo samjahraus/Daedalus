@@ -57,7 +57,7 @@ links:
   with a `.daedalus/`, its branch, and whether its `origin` matches `url`. `--clone` clones the missing ones into
   their `path` (it asks first; it only clones, never pushes or creates a remote). A link without `url` is allowed
   while the neighbour has no remote yet; `doctor` warns about it.
-- Links are not directional. The engine lists its apps the same way (`links: {materia: ../Kalopsia_Materia_Next}`)
+- Links are not directional. The engine lists its apps the same way (`links: {materia: ../Kalopsia_Materia}`)
   only so it can show who waits on it; it never builds against them.
 
 Rejected:
@@ -199,13 +199,13 @@ Sam, 2026-12-07:
 5. Every link names its git repo (`url`) so a missing neighbour can be cloned; Daedalus checks that linked repos
    exist locally.
 
-## State of the repos on 2026-12-07
+## State of the repos (updated 2026-12-07)
 
 | Repo | Local | Git | Remote |
 |---|---|---|---|
-| Engine | `C:\Kalopsia\Kalopsia` (to be renamed `Kalopsia_Engine`) | yes, `main` | none yet |
-| Materia (new) | `C:\Kalopsia\Materia`, being created by the engine split | not yet | none yet |
+| Engine | `C:\Kalopsia\Kalopsia_Engine` | yes, `main` | `samjahraus/Kalopsia_Engine` |
+| Materia (new) | `C:\Kalopsia\Kalopsia_Materia` | yes, `main` | `samjahraus/Kalopsia_Materia` |
+| Materia (old) | `C:\Kalopsia\Kalopsia_Materia_Legacy` | yes | `samjahraus/Kalopsia_Materia_Legacy` |
 | Kalopsia_Shared | `C:\Kalopsia\Kalopsia_Shared` | yes | `samjahraus/Kalopsia_Shared` |
 
-The engine and the new Materia repo need a GitHub remote before their links can carry a `url`; until then
-`doctor` warns about the missing url.
+The new Materia repo links the engine with its url (`daedalus links` reports it clean).
