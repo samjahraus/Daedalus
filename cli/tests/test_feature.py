@@ -195,3 +195,10 @@ def test_a_delta_creates_its_new_nodes():
         assert "| [thing-io](nodes/thing-io.md) | Files in and out |" in index.read_text(encoding="utf-8")
     # applying again changes nothing
     assert "new node" not in roles.apply_nav_delta(repo, bp)
+
+
+def test_cargo_manifest_dependencies_are_edges():
+    from daedalus import nav
+    m = ("[package]\nname = \"a\"\n\n[dependencies]\nkalopsia-gpu.workspace = true\nthiserror = \"2\"\n"
+         "kalopsia-assets = { path = \"../kalopsia-assets\" }\n\n[dev-dependencies]\ntempfile.workspace = true\n")
+    assert nav._cargo_deps(m) == ["kalopsia-gpu", "thiserror", "kalopsia-assets"]

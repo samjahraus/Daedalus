@@ -183,6 +183,20 @@ def _resolve_js(spec: str, importer: str, aliases, known: set[str]) -> str | Non
     return None
 
 
+def _cargo_deps(manifest: str) -> list[str]:
+    """Crate names under [dependencies] and [build-dependencies] (dev-dependencies are tests, not edges)."""
+    names, on = [], False
+    for line in manifest.splitlines():
+        s = line.strip()
+        if s.startswith("["):
+            on = s in ("[dependencies]", "[build-dependencies]")
+            continue
+        m = re.match(r"([A-Za-z0-9_-]+)\s*(?:\.workspace\s*)?=", s) if on else None
+        if m:
+            names.append(m.group(1))
+    return names
+
+
 def compute_edges(repo: Repo, nodes: list[Node]) -> dict[str, set[str]]:
     files = repo_files(repo)
     owned = {f: o.id for f in files if (o := owner(nodes, f))}
@@ -191,6 +205,19 @@ def compute_edges(repo: Repo, nodes: list[Node]) -> dict[str, set[str]]:
         by_tail.setdefault(Path(f).name.lower(), []).append(f)
     deps: dict[str, set[str]] = {n.id: set() for n in nodes}
     aliases = None
+    # Rust: a crate's Cargo.toml names the crates it depends on; each maps to the node owning that crate's manifest
+    crates = {Path(f).parent.name: owned[f] for f in owned if Path(f).name == "Cargo.toml" and "/" in f}
+    for f, node_id in owned.items():
+        if Path(f).name != "Cargo.toml" or "/" not in f:
+            continue
+        try:
+            manifest = (repo.top / f).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for name in _cargo_deps(manifest):
+            target = crates.get(name)
+            if target and target != node_id:
+                deps[node_id].add(target)
     for f, node_id in owned.items():
         suffix = Path(f).suffix.lower()
         if suffix not in CODE_EXT and suffix not in JS_EXT:
