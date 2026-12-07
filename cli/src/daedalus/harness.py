@@ -172,16 +172,20 @@ def _self_shim() -> Path | None:
     import tempfile
     exe = sys.executable
     d = Path(tempfile.gettempdir()) / "daedalus-self" / hashlib.sha1(exe.encode()).hexdigest()[:10]
+    # On Windows both: cmd and PowerShell find `daedalus.cmd` through PATHEXT, but Git Bash ignores PATHEXT and
+    # would fall through to whatever `daedalus` comes later on PATH (a stale tool install), so an extension-less
+    # shell launcher sits beside it.
+    posix_exe = exe.replace("\\", "/")
+    files = [(d / "daedalus", f'#!/bin/sh\nexec "{posix_exe}" -m daedalus "$@"\n')]
+    if os.name == "nt":
+        files.append((d / "daedalus.cmd", f'@"{exe}" -m daedalus %*\r\n'))
     try:
         d.mkdir(parents=True, exist_ok=True)
-        if os.name == "nt":
-            f, body = d / "daedalus.cmd", f'@"{exe}" -m daedalus %*\r\n'
-        else:
-            f, body = d / "daedalus", f'#!/bin/sh\nexec "{exe}" -m daedalus "$@"\n'
-        if not f.is_file() or f.read_text(encoding="utf-8") != body:
-            f.write_text(body, encoding="utf-8", newline="")
-            if os.name != "nt":
-                f.chmod(0o755)
+        for f, body in files:
+            if not f.is_file() or f.read_text(encoding="utf-8") != body:
+                f.write_text(body, encoding="utf-8", newline="")
+                if os.name != "nt":
+                    f.chmod(0o755)
         return d
     except OSError:
         return None

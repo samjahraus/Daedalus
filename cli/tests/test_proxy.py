@@ -49,6 +49,10 @@ def test_routing_is_child_only():
     plain = harness._child_env({})
     first = plain["PATH"].split(harness.os.pathsep)
     assert "daedalus-self" in first[0]                       # the running daedalus comes first, then rtk
+    shim = Path(first[0])                                    # Git Bash ignores PATHEXT: an extension-less launcher too
+    assert sys.executable.replace("\\", "/") in (shim / "daedalus").read_text(encoding="utf-8")
+    if harness.os.name == "nt":
+        assert (shim / "daedalus.cmd").is_file()
     if harness.rtk_dir():
         assert first[1] == str(harness.rtk_dir())
     assert "ANTHROPIC_BASE_URL" not in plain or plain["ANTHROPIC_BASE_URL"] != "x"
