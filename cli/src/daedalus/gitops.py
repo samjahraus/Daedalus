@@ -72,7 +72,7 @@ def commit_message(repo: Repo, bp: state.Blueprint) -> str:
         verdict = "accepted" if meta.get("verdict") == "accept" else str(meta.get("verdict") or "no verdict")
         lines.append(f"Reviewed{who}: {verdict} ({rev[2].name}).")
     over = next((e for e in reversed(bp.events()) if e.get("type") == "transition" and e.get("to") == "accepted"
-                 and e.get("from") == "changes_requested"), None)
+                 and (e.get("from") == "changes_requested" or e.get("by") == "you")), None)
     if over:
         lines.append(f"Review overruled: {over.get('note') or 'no note'}")
     lines.append(f"Daedalus-Blueprint: {bp.id}")

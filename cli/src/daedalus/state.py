@@ -293,7 +293,10 @@ def check_preconditions(repo: Repo, bp: Blueprint, target: str, by: str | None =
         pend = pending_tiers(repo, bp, None, "merge")
         if pend:
             raise Refused(f"your {' and '.join(pend)} check hasn't passed yet; do it before merging")
-    elif target == "accepted" and bp.status == "changes_requested":
+    elif target == "accepted" and (bp.status == "changes_requested" or (
+            by == "you" and bp.status == "in_review"
+            and ((bp.latest_review() or (0, {}, None))[1].get("verdict") != "accept"))):
+        # in_review: the worker fixed a review's points and you accept them without another review call
         # only the human overrules a review, and says why
         if by != "you":
             raise Refused("only you can accept over a changes_requested review")
