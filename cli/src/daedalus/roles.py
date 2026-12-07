@@ -1420,6 +1420,62 @@ def merge(repo: Repo, bp_id: str, out=print, push: bool | None = None, leave_out
     return msg
 
 
+def _tagged(gotcha: str, bp_id: str) -> str:
+    """A gotcha carries its blueprint id once; a worker that already wrote it doesn't get a second."""
+    return gotcha if bp_id in gotcha else f"{gotcha} ({bp_id})"
+
+
+def _create_node(repo: Repo, bp: state.Blueprint, node: dict) -> bool:
+    """Write a node a delta's `new_nodes` declares (a new crate or module), in the shape `init` writes, with its
+    files, purpose, entry and gotchas. An existing node is left alone: its changes go through `nodes`."""
+    nid = str(node.get("id") or "").strip()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", nid):
+        return False
+    npath = repo.root / "nav" / "nodes" / f"{nid}.md"
+    if npath.is_file():
+        return False
+    files = [str(f) for f in node.get("files") or []]
+    gotchas = [str(g) for g in node.get("gotchas") or node.get("gotchas_add") or [] if g]
+    entry = node.get("entry")
+    lines = ["---", f"id: {nid}", "# generated: written by `nav sync`, never edited by hand or by agents", "generated:",
+             f"  files: [{', '.join(files)}]", "  depends_on: []", "  used_by: []", "  symbols: []",
+             "  verified_at: 0000000", "---", "", f"# {nid}", "",
+             "<!-- curated: changed only through a blueprint's nav-delta.yaml, applied on merge -->", "",
+             f"**Purpose:** {node.get('purpose') or ''}".rstrip(), "",
+             f"**Entry:** `{entry}`" if entry else "**Entry:**", "", "**Gotchas:**"]
+    lines += [f"- {_tagged(g, bp.id)}" for g in gotchas]
+    npath.parent.mkdir(parents=True, exist_ok=True)
+    npath.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return True
+
+
+def _index_rows(repo: Repo, nodes: list[dict]) -> None:
+    """Add a NAVIGATION.md row for each new node after the table's last row, its dependencies from `nav sync`."""
+    from . import nav
+    index = repo.root / "nav" / "NAVIGATION.md"
+    if not index.is_file():
+        return
+    text = index.read_text(encoding="utf-8")
+    deps = {n.id: n.depends_on for n in nav.load_nodes(repo)}
+    rows = []
+    for node in nodes:
+        nid = node["id"]
+        if f"(nodes/{nid}.md)" in text:
+            continue
+        purpose = re.split(r"(?<=[a-z)]): |\. ", str(node.get("purpose") or ""), maxsplit=1)[0].rstrip(".")
+        entry = f"`{node['entry']}`" if node.get("entry") else ""
+        rows.append(f"| [{nid}](nodes/{nid}.md) | {purpose} | {entry} | {', '.join(deps.get(nid) or []) or 'none'} |")
+    if not rows:
+        return
+    lines = text.split("\n")
+    last = max((i for i, ln in enumerate(lines) if ln.startswith("| [")), default=None)
+    if last is None:
+        lines += rows
+    else:
+        lines[last + 1:last + 1] = rows
+    index.write_text("\n".join(lines), encoding="utf-8")
+
+
 def apply_nav_delta(repo: Repo, bp: state.Blueprint) -> str:
     path = bp.dir / "nav-delta.yaml"
     if not path.is_file():
@@ -1440,10 +1496,16 @@ def apply_nav_delta(repo: Repo, bp: state.Blueprint) -> str:
             text = text.replace(f"- {g}\n", "")
         adds = [g for g in node.get("gotchas_add") or [] if g and g not in text]
         if adds:
-            text = text.rstrip("\n") + "\n" + "".join(f"- {g} ({bp.id})\n" for g in adds)
+            text = text.rstrip("\n") + "\n" + "".join(f"- {_tagged(g, bp.id)}\n" for g in adds)
         npath.write_text(text, encoding="utf-8")
         if adds or node.get("purpose") or node.get("entry") or node.get("gotchas_remove"):
             done.append(nid)
+    created = [n for n in data.get("new_nodes") or [] if _create_node(repo, bp, n)]
+    if created:
+        from . import nav
+        nav.sync(repo)
+        _index_rows(repo, created)
+        done += [f"new node {n['id']}" for n in created]
     route = data.get("route") or {}
     if route.get("task_type") and route.get("steps"):
         rpath = repo.root / "nav" / "routes" / f"{route['task_type']}.md"

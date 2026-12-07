@@ -170,3 +170,28 @@ def test_a_named_folder_covers_its_files():
     assert checks.dir_named_in(note, "tools/gen/a.py")
     assert not checks.dir_named_in(note, "crates/kalopsia-gpu/src/image.rs")
     assert not checks.dir_named_in("see crates and things", "crates/x.rs")
+
+
+def test_a_delta_creates_its_new_nodes():
+    from types import SimpleNamespace
+    from daedalus import roles
+    from test_lean import make_repo
+    repo = make_repo()
+    d = repo.root / "work" / "BP-900"
+    d.mkdir(parents=True)
+    (d / "nav-delta.yaml").write_text(
+        "blueprint: BP-900\nnodes: []\nnew_nodes:\n"
+        "  - id: thing-io\n    purpose: \"Files in and out: decode and encode.\"\n"
+        "    entry: crates/thing-io/src/lib.rs\n    files:\n      - crates/thing-io/**\n"
+        "    gotchas:\n      - \"Sniffed by magic bytes. (BP-900)\"\n      - \"No colour conversion.\"\n",
+        encoding="utf-8")
+    bp = SimpleNamespace(id="BP-900", dir=d)
+    assert "new node thing-io" in roles.apply_nav_delta(repo, bp)
+    node = (repo.root / "nav" / "nodes" / "thing-io.md").read_text(encoding="utf-8")
+    assert "files: [crates/thing-io/**]" in node and "**Entry:** `crates/thing-io/src/lib.rs`" in node
+    assert "- Sniffed by magic bytes. (BP-900)\n" in node and "- No colour conversion. (BP-900)\n" in node
+    index = repo.root / "nav" / "NAVIGATION.md"
+    if index.is_file():
+        assert "| [thing-io](nodes/thing-io.md) | Files in and out |" in index.read_text(encoding="utf-8")
+    # applying again changes nothing
+    assert "new node" not in roles.apply_nav_delta(repo, bp)
