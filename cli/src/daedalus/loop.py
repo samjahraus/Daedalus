@@ -45,6 +45,10 @@ def run(repo: Repo, bp_id: str, out=print, proxy_override: str | None = None) ->
                 if final:     # the slow ones, once, now that the review won't send the code back
                     live.set_loop(repo, bp_id, f"verify {' '.join(final)}")
                     verify.verify_blueprint(repo, bp_id, final, ask=_no_ask, out=out)
+                    if _suspect(repo, bp_id):
+                        return _stop(repo, bp_id, f"{bp_id}'s verify failed outside its change (likely the "
+                                                  f"environment, not the worker); see the verify summary",
+                                     needs_you=True)
                     continue  # a failure moved it back to in_progress for the worker
                 if feature.on(repo):
                     # the feature flow: accepted work is committed locally and the next blueprint starts; your
@@ -88,6 +92,10 @@ def run(repo: Repo, bp_id: str, out=print, proxy_override: str | None = None) ->
                 if machine:
                     live.set_loop(repo, bp_id, f"verify {' '.join(machine)}")
                     verify.verify_blueprint(repo, bp_id, machine, ask=_no_ask, out=out)
+                    if _suspect(repo, bp_id):
+                        return _stop(repo, bp_id, f"{bp_id}'s verify failed outside its change (likely the "
+                                                  f"environment, not the worker); see the verify summary",
+                                     needs_you=True)
                     continue      # a failure moved it back to in_progress (or escalated); either way, loop
                 live.set_loop(repo, bp_id, "review")
                 msg = roles.review(repo, bp_id, out=out, proxy_override=proxy_override)
@@ -122,6 +130,12 @@ def run(repo: Repo, bp_id: str, out=print, proxy_override: str | None = None) ->
         return _stop(repo, bp_id, f"{bp_id}: run stopped (Ctrl-C)")
     except Refused as e:
         return _stop(repo, bp_id, f"{bp_id}: refused: {e}")
+
+
+def _suspect(repo: Repo, bp_id: str) -> bool:
+    """The latest verify failed only outside the blueprint's change: stop for you instead of going round again."""
+    e = next((e for e in reversed(state.get(repo, bp_id).events()) if e.get("type") == "verify"), {})
+    return e.get("result") == "fail" and bool(e.get("suspect"))
 
 
 def _no_ask(prompt: str) -> str:

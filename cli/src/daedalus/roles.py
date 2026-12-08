@@ -96,7 +96,7 @@ def route_summary(repo: Repo, bp: state.Blueprint) -> str:
         c = role_cfg(repo, role, bp)
         bits = " ".join(str(x) for x in (c.get("model"), c.get("effort")) if x) or c.get("cli", "")
         parts.append(f"{role} {bits}" + (" (stepped up)" if str(c.get("_tier_why", "")).startswith("stepped up") else ""))
-    return "  ·  ".join(parts)
+    return "  ·  ".join(parts) + "  (defaults; `work --cli/--model` overrides them for one run)"
 
 
 def role_cfg(repo: Repo, role: str, bp: state.Blueprint | None = None) -> dict:
@@ -614,7 +614,8 @@ def work(repo: Repo, bp_id: str, interactive: bool = False, dry_run: bool = Fals
         msg, ok = f"{bp.id}: worker is blocked; escalated to you (see worklog.md)", False
     else:
         try:
-            state.transition(repo, bp.id, "implemented", "worker")
+            if state.reload(bp).status != "implemented":     # a verify that passed meanwhile may have moved it
+                state.transition(repo, bp.id, "implemented", "worker")
             msg, ok = f"{bp.id}: implemented", True
         except Refused as e:
             msg, ok = f"{bp.id}: still in_progress ({e})", False
@@ -1409,8 +1410,7 @@ def merge(repo: Repo, bp_id: str, out=print, push: bool | None = None, leave_out
     state.transition(repo, bp.id, "merged", by)
     msg = f"{bp.id}: merged. Nav delta applied: {applied or 'nothing to apply'}."
     # `applied` lists node ids and "route <task_type>" entries; routes are picked up below by last_used
-    nav_files = [rel(repo, repo.root / "nav" / "nodes" / f"{n.strip()}.md") for n in applied.split(",")
-                 if n.strip() and not n.strip().startswith("route ")]
+    nav_files = merge_nav_files(repo, applied)
     nav_files += [rel(repo, p) for p in (repo.root / "nav" / "routes").glob("*.md")
                   if f"last_used: {bp.id}" in p.read_text(encoding="utf-8")] if (repo.root / "nav" / "routes").is_dir() else []
     try:
@@ -1429,6 +1429,26 @@ def merge(repo: Repo, bp_id: str, out=print, push: bool | None = None, leave_out
     elif mode != "never":
         msg += " `daedalus push` sends it."
     return msg
+
+
+def merge_nav_files(repo: Repo, applied: str) -> list[str]:
+    """The nav files a merge changed, from apply_nav_delta's summary ("core, new node io, route add-op"). A new
+    node runs `nav sync` (every node's generated block) and adds NAVIGATION.md rows, so then every changed file
+    under nav/ goes in."""
+    out, created = [], False
+    for n in (x.strip() for x in applied.split(",")):
+        if not n or n.startswith("route "):
+            continue
+        if n.startswith("new node "):
+            n, created = n[len("new node "):].strip(), True
+        p = repo.root / "nav" / "nodes" / f"{n}.md"
+        if p.is_file():
+            out.append(rel(repo, p))
+    if created and repo.is_git():
+        nav_rel = rel(repo, repo.root / "nav")
+        changed = repo.git("ls-files", "-m", "-o", "--exclude-standard", "--", nav_rel, check=False).splitlines()
+        out += [f.strip() for f in changed if f.strip()]
+    return sorted(set(out))
 
 
 def _tagged(gotcha: str, bp_id: str) -> str:

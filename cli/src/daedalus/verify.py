@@ -241,11 +241,12 @@ def verify_blueprint(repo: Repo, bp_id: str, tiers: list[str], ask=input, out=pr
 
         res = run_tier(repo, tier, bp.id)
         result = "pass" if res.passed else "fail"
+        suspect = None if res.passed else outside_files(repo, bp, res)
         # the summary path lets the worker's next pack include the compacted errors
         msgs = state.record_verify(repo, bp.id, tier, result, commit, "cli",
                                    errors=len(res.errors), warnings=len(res.warnings), log=str(res.log),
                                    summary=str(res.summary) if res.summary else None,
-                                   captures=res.captures or None)
+                                   captures=res.captures or None, suspect=suspect)
         out(f"  verify {tier}: {result.upper()}  ({len(res.errors)} errors, {len(res.warnings)} warnings, "
             f"{res.seconds:.0f}s)  summary: {_rel(repo, res.summary)}")
         for f in res.errors[:5]:
@@ -255,4 +256,71 @@ def verify_blueprint(repo: Repo, bp_id: str, tiers: list[str], ask=input, out=pr
         all_ok &= res.passed
         if not res.passed:
             break
+    if all_ok:
+        advance_after_fix(repo, bp.id, commit, out)
     return all_ok
+
+
+def advance_after_fix(repo: Repo, bp_id: str, code: str, out=print) -> None:
+    """A blueprint a failed verify sent back to in_progress, fixed by someone other than its worker: once every
+    check review needs has passed on this code, it is implemented again (no worker run needed)."""
+    bp = state.get(repo, bp_id)
+    if bp.status != "in_progress":
+        return
+    last = next((e for e in reversed(bp.events()) if e.get("type") == "transition" and e.get("to") == "in_progress"),
+                None)
+    if (not last or last.get("from") not in ("implemented", "accepted")
+            or not str(last.get("note", "")).startswith("verify")):
+        return
+    if state.pending_tiers(repo, bp, code, "review"):
+        return
+    try:
+        state.transition(repo, bp.id, "implemented", "cli", "verify passed after the fix")
+        out(f"  {bp.id}: every check passed on this code; implemented again, review is next")
+    except Refused as e:
+        out(f"  {bp.id}: the checks pass, but it stays in_progress ({e})")
+
+
+# where a failure points: rustc's "--> file:line", a panic's "panicked at file:line", and any parser's file
+_POINTERS = [re.compile(r"-->\s+(?P<file>(?:[A-Za-z]:)?[^\s:]+):\d+"),
+             re.compile(r"panicked at (?P<file>(?:[A-Za-z]:)?[^\s:]+):\d+")]
+
+
+def failure_files(res: TierResult) -> list[str]:
+    files = {f.file for f in res.errors if f.file}
+    if res.log and res.log.is_file():
+        text = res.log.read_text(encoding="utf-8", errors="replace")
+        for pat in _POINTERS:
+            files |= {m.group("file") for m in pat.finditer(text)}
+    return sorted(files)
+
+
+def outside_files(repo: Repo, bp: state.Blueprint, res: TierResult) -> list[str] | None:
+    """The files a failure points at, when every one is outside what the blueprint changed and every node that
+    depends on what it changed: likely the environment (a stale build, another crate), not the worker. None when
+    any is inside, or when the failure names no file (then it's the worker's, as before)."""
+    from . import checks, nav
+    pointed = failure_files(res)
+    if not pointed:
+        return None
+    top = repo.top.resolve()
+    mine = set(checks.own_files(repo, bp, checks.diff_base(repo, bp))[0])
+    nodes = nav.load_nodes(repo)
+    touched = {o.id for o in (nav.owner(nodes, f) for f in mine) if o} | {n for n in bp.lst("nav") if ":" not in n}
+    reach = touched | set(nav.impact(repo, sorted(touched)))
+    for raw in pointed:
+        f = raw.replace("\\", "/")
+        p = Path(raw)
+        if p.is_absolute():
+            try:
+                f = p.resolve().relative_to(top).as_posix()
+            except ValueError:
+                continue                  # outside this repo (a linked repo, a toolchain): not this worker's
+        if f.startswith("target/") or "/target/" in f:
+            continue
+        if f in mine:
+            return None
+        o = nav.owner(nodes, f)
+        if o and o.id in reach:
+            return None                   # downstream of the change: it may well have caused it
+    return pointed

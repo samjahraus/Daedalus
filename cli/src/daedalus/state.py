@@ -395,7 +395,7 @@ def transition(repo: Repo, bp_id: str, target: str, by: str, note: str | None = 
 def record_verify(repo: Repo, bp_id: str, tier: str, result: str, commit: str, by: str,
                   errors: int | None = None, warnings: int | None = None, log: str | None = None,
                   summary: str | None = None, note: str | None = None,
-                  captures: list[str] | None = None) -> list[str]:
+                  captures: list[str] | None = None, suspect: list[str] | None = None) -> list[str]:
     """Record a verify run. Returns follow-up messages (bounce, escalation). A human tier's `note` is what
     the worker reads next attempt when it failed."""
     bp = get(repo, bp_id)
@@ -416,12 +416,21 @@ def record_verify(repo: Repo, bp_id: str, tier: str, result: str, commit: str, b
         ev["note"] = note
     if captures:
         ev["captures"] = captures
+    if suspect and result == "fail":
+        ev["suspect"] = "environment"
+        ev["suspect_files"] = suspect[:20]
     from . import links
     up = links.upstream_ids(repo, bp)
     if up:
         ev["upstream"] = up        # the linked repos' code this ran against: a later change there makes it stale
     bp.log(ev)
     msgs = []
+    if result == "fail" and ev.get("suspect"):
+        msgs.append("every error is outside what this blueprint changed and everything that depends on it ("
+                    + ", ".join(suspect[:4]) + "): likely the environment (a stale build, another crate), so it "
+                    "doesn't count against the worker and nothing is sent back. Fix it and verify again; if the "
+                    f"change did cause it, `daedalus mark {bp.id} in_progress` sends it to the worker")
+        return msgs
     if result == "fail":
         fails = 0                         # failures of this tier since its last pass: a pass resets the count
         for e in reversed(reload(bp).attempt()):
@@ -429,7 +438,7 @@ def record_verify(repo: Repo, bp_id: str, tier: str, result: str, commit: str, b
                 continue
             if e.get("result") == "pass":
                 break
-            fails += e.get("result") == "fail"
+            fails += e.get("result") == "fail" and not e.get("suspect")
         cap = repo.limit("max_verify_retries")
         msgs.append(f"failures this attempt: {fails}/{cap}")
         if fails >= cap:
