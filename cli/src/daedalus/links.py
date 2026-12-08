@@ -230,8 +230,26 @@ def built_against(repo: Repo, bp) -> list[str]:
 
 # ---------- edits in a linked repo during a run ----------
 
+RUNNING = ("in_progress", "changes_requested")      # a worker of that repo's own may be changing it now
+UNMERGED = ("in_progress", "implemented", "in_review", "changes_requested", "accepted", "escalated")
+
+
+def _running(other: Repo) -> list[str]:
+    from . import state
+    return [b.id for b in state.all_blueprints(other) if b.status in RUNNING]
+
+
+def claimed(other: Repo) -> set[str]:
+    """Files that repo's own unmerged blueprints changed (their workers' `files` events): their work, not a
+    dependent's."""
+    from . import state
+    return {str(f) for b in state.all_blueprints(other) if b.status in UNMERGED
+            for e in b.events() if e.get("type") == "files" for f in e.get("files") or []}
+
+
 def snapshot(repo: Repo) -> dict[str, dict]:
-    """{alias: {file: fingerprint}} of each linked repo's dirty files, to tell afterwards what a run changed there."""
+    """{alias: {"prints": {file: fingerprint}, "running": [ids]}} of each linked repo: its dirty files, to tell
+    afterwards what a run changed there, and the blueprints a worker of its own may be running on meanwhile."""
     from .roles import dirty_now
     out = {}
     for alias in configured(repo):
@@ -239,29 +257,54 @@ def snapshot(repo: Repo) -> dict[str, dict]:
             other = linked(repo, alias)
         except Refused:
             continue
-        d = dirty_now(other)
-        out[alias] = dict(d.prints)
+        out[alias] = {"prints": dict(dirty_now(other).prints), "running": _running(other)}
     return out
 
 
-def edits_since(repo: Repo, before: dict[str, dict]) -> dict[str, list[str]]:
-    """{alias: files} the linked repos changed since `before` (new dirty files, or dirty ones whose content moved)."""
+def edits_since(repo: Repo, before: dict[str, dict]) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """What the linked repos changed since `before` (new dirty files, or dirty ones whose content moved), split in
+    two: ({alias: files} this run must have changed, {alias: ids of that repo's own blueprints}) for changes that
+    repo's own work accounts for. A change is that repo's own when one of its unmerged blueprints' workers lists
+    the file, or when one of its blueprints was running beside this run (two workers at once, one per repo): the
+    other worker may not have logged its files yet, and blaming this run would fail its precheck for nothing."""
     now = snapshot(repo)
-    out = {}
-    for alias, prints in now.items():
-        old = before.get(alias, {})
-        changed = sorted(f for f, fp in prints.items() if f not in old or old[f] != fp)
-        if changed:
-            out[alias] = changed
-    return out
+    blamed, theirs = {}, {}
+    for alias, snap in now.items():
+        old = before.get(alias) or {}
+        prints, old_prints = snap["prints"], old.get("prints") or {}
+        changed = sorted(f for f, fp in prints.items() if f not in old_prints or old_prints[f] != fp)
+        if not changed:
+            continue
+        running = sorted(set(old.get("running") or []) | set(snap["running"]))
+        try:
+            mine = claimed(linked(repo, alias))
+        except Refused:
+            mine = set()
+        if running:
+            theirs[alias] = running
+            continue
+        left = [f for f in changed if f not in mine]
+        if left:
+            blamed[alias] = left
+    return blamed, theirs
 
 
-def recorded_edits(bp) -> dict[str, list[str]]:
+def recorded_edits(bp, repo: Repo | None = None) -> dict[str, list[str]]:
+    """{alias: files} a worker of `bp` was recorded editing in linked repos. With `repo`, files that linked repo's
+    own unmerged blueprints have since claimed are dropped: they were its worker's, running at the same time."""
     out: dict[str, set] = {}
     for e in bp.events():
         if e.get("type") == "linked_edits":
             for alias, files in (e.get("edits") or {}).items():
                 out.setdefault(alias, set()).update(files)
+    if repo is not None:
+        for alias in list(out):
+            try:
+                out[alias] -= claimed(linked(repo, alias))
+            except Refused:
+                pass
+            if not out[alias]:
+                del out[alias]
     return {a: sorted(f) for a, f in out.items()}
 
 

@@ -619,7 +619,10 @@ def work(repo: Repo, bp_id: str, interactive: bool = False, dry_run: bool = Fals
             msg, ok = f"{bp.id}: implemented", True
         except Refused as e:
             msg, ok = f"{bp.id}: still in_progress ({e})", False
-    elsewhere = links.edits_since(repo, linked_before)
+    elsewhere, theirs = links.edits_since(repo, linked_before)
+    if theirs:
+        msg += (". A linked repo changed meanwhile, taken as its own blueprints' work ("
+                + "; ".join(f"{a}: {', '.join(ids)} running" for a, ids in theirs.items()) + ")")
     if elsewhere:
         bp.log({"type": "linked_edits", "by": "worker", "edits": elsewhere})
         msg += (". It also edited a linked repo (" + "; ".join(f"{a}: {', '.join(f[:4])}" for a, f in elsewhere.items())

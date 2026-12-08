@@ -182,7 +182,7 @@ def precheck(repo: Repo, bp_id: str) -> list[Check]:
     # linked repos: the worker never edits them, and the checks ran against the code that's there now
     from . import links
     if links.configured(repo) or links.linked_refs(bp):
-        edits = links.recorded_edits(bp)
+        edits = links.recorded_edits(bp, repo)
         still = {}
         for alias, files in edits.items():
             try:

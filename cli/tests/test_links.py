@@ -192,13 +192,31 @@ def test_worker_edits_in_a_linked_repo_are_caught():
     engine, app = pair("accepted", "in_progress")
     before = links.snapshot(app)
     (engine.top / "lib.rs").write_text("pub fn op() { /* app worker was here */ }\n", encoding="utf-8")
-    edits = links.edits_since(app, before)
-    assert edits == {"engine": ["lib.rs"]}
+    edits, theirs = links.edits_since(app, before)
+    assert edits == {"engine": ["lib.rs"]} and theirs == {}
     state.get(app, "BP-004").log({"type": "linked_edits", "by": "worker", "edits": edits})
     (state.get(app, "BP-004").dir / "worklog.md").write_text("# worklog\n", encoding="utf-8")
     (state.get(app, "BP-004").dir / "nav-delta.yaml").write_text("nodes: []\n", encoding="utf-8")
     res = {c.name: c for c in checks.precheck(app, "BP-004")}
     assert not res["linked repos untouched"].ok and "lib.rs" in res["linked repos untouched"].detail
+
+
+def test_a_linked_repos_own_worker_running_alongside_is_not_blamed():
+    engine, app = pair("accepted", "in_progress")
+    blueprint(engine, "BP-018", "in_progress")          # the engine's own worker runs at the same time
+    before = links.snapshot(app)
+    (engine.top / "Cargo.lock").write_text("# blake3, serde\n", encoding="utf-8")
+    edits, theirs = links.edits_since(app, before)
+    assert edits == {} and theirs == {"engine": ["BP-018"]}
+    # an edit recorded before this fix: once BP-018's worker lists the file, it's no longer this run's
+    bp = state.get(app, "BP-004")
+    bp.log({"type": "linked_edits", "by": "worker", "edits": {"engine": ["Cargo.lock"]}})
+    assert links.recorded_edits(bp, app) == {"engine": ["Cargo.lock"]}
+    state.get(engine, "BP-018").log({"type": "files", "by": "worker", "files": ["Cargo.lock"]})
+    assert links.recorded_edits(bp, app) == {}
+    (bp.dir / "worklog.md").write_text("# worklog\n", encoding="utf-8")
+    (bp.dir / "nav-delta.yaml").write_text("nodes: []\n", encoding="utf-8")
+    assert {c.name: c for c in checks.precheck(app, "BP-004")}["linked repos untouched"].ok
 
 
 def test_worker_pack_has_the_upstream_contract():
