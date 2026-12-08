@@ -45,7 +45,8 @@ Caps come from `config.yaml` (`max_verify_retries`, `max_review_cycles`). Hittin
   dependent starts once its linked blocker is accepted and builds against that repo as it is on disk; its checks
   record the linked code they ran on, so a later change there makes them stale; it merges only after the linked
   blocker is merged, and its commit names the linked commit (`Built-against:`). A worker never edits a linked
-  repo: that work is a blueprint there. `daedalus links` shows the links; `--clone` fetches a missing one.
+  repo: that work is a blueprint there. A linked repo's ADRs that bind this one are cited as
+  `engine:ADR-001` in `adrs`. `daedalus links` shows the links; `--clone` fetches a missing one.
 
 ## Knowledge
 

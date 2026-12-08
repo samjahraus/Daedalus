@@ -108,6 +108,32 @@ def describe_ref(repo: Repo, ref: str) -> str:
         return f"{ref} (missing: {e})"
 
 
+# ---------- ADRs across repos ----------
+
+def find_adr(repo: Repo, ref: str) -> Path | None:
+    """The file of a cited ADR: `ADR-003` in this repo's decisions/, `engine:ADR-001` in a linked repo's. None
+    when it doesn't exist; Refused when the alias is unknown or its repo isn't here."""
+    alias, _, adr = str(ref).partition(":") if ":" in str(ref) else (None, "", str(ref))
+    target = linked(repo, alias) if alias else repo
+    return next((target.root / "decisions").glob(f"{adr.strip()}*.md"), None)
+
+
+def adr_problem(repo: Repo, ref: str) -> str | None:
+    """Why a cited ADR can't be cited (missing, not locked, its repo not here), or None."""
+    from .repo import read_doc
+    try:
+        hit = find_adr(repo, ref)
+    except Refused as e:
+        return f"{ref}: {e}"
+    if not hit:
+        where = f"the {ref.split(':')[0]} repo's decisions/" if ":" in ref else "decisions/"
+        return f"{ref} doesn't exist in {where}"
+    meta, _ = read_doc(hit)
+    if meta.get("status") != "locked":
+        return f"{ref} is '{meta.get('status')}', not locked"
+    return None
+
+
 # ---------- what code a pass was verified against ----------
 
 def tree_id(top: Path) -> str:
@@ -262,6 +288,52 @@ def upstream_block(repo: Repo, ref: str) -> str:
     if files:
         parts.append("### files it changed\n" + "\n".join(f"- {f}" for f in files))
     return "\n\n".join(parts)
+
+
+def upstream_nodes(target: Repo, b) -> list[str]:
+    """The linked blueprint's nav nodes: the ones it lists, the new ones its delta created, and the owners of the
+    files it changed, in that order, without repeats."""
+    import yaml
+    from . import nav
+    ids = [n for n in b.lst("nav") if ":" not in n]
+    delta = b.dir / "nav-delta.yaml"
+    if delta.is_file():
+        try:
+            data = yaml.safe_load(delta.read_text(encoding="utf-8")) or {}
+        except yaml.YAMLError:
+            data = {}
+        ids += [str(n.get("id")) for n in data.get("new_nodes") or [] if isinstance(n, dict) and n.get("id")]
+    nodes = nav.load_nodes(target)
+    for e in b.events():
+        if e.get("type") == "files":
+            for f in e.get("files") or []:
+                o = nav.owner(nodes, str(f).replace("\\", "/"))
+                if o:
+                    ids.append(o.id)
+    have = {n.id for n in nodes}
+    return [n for n in dict.fromkeys(ids) if n in have]
+
+
+def upstream_extras(repo: Repo, ref: str) -> list[tuple[str, str]]:
+    """(title, body) blocks from the linked repo for the dependent's worker: the routes for the nodes the linked
+    blueprint touched (how to do this kind of task there) and those nodes' API digests (declarations as they are
+    now), so the worker builds against them without exploring that repo."""
+    from . import digest, pack as packs
+    try:
+        target, b = resolve(repo, ref)
+    except Refused:
+        return []
+    alias = parse_ref(ref)[0]
+    ids = upstream_nodes(target, b)
+    out = []
+    files = sorted({f for e in b.events() if e.get("type") == "files" for f in e.get("files") or []})
+    for name, text in packs._routes_for(target, ids, files):
+        out.append((f"{alias} route {name} (how this is done in {target.top.name})", text))
+    for n in ids:
+        d = digest.node_digest(target, n)
+        if d:
+            out.append((f"{alias}:{n} API digest (declarations as they are now; read-only)", d))
+    return out
 
 
 def linked_node(repo: Repo, ref: str) -> str | None:

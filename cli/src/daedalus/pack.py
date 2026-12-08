@@ -142,8 +142,12 @@ def build(repo: Repo, role: str, bp: Blueprint | None = None, extra: list[tuple[
             ep = next((repo.root / "work").glob(f"{epic}*/epic.md"), None)
             if ep:
                 pack.add(4, f"{epic} epic", ep.read_text(encoding="utf-8"))
-        for adr in bp.lst("adrs"):
-            hit = next((repo.root / "decisions").glob(f"{adr}*.md"), None)
+        from . import links
+        for adr in bp.lst("adrs"):          # engine:ADR-001 is read from the linked repo
+            try:
+                hit = links.find_adr(repo, adr)
+            except Refused:
+                hit = None
             pack.add(4, f"{adr}", hit.read_text(encoding="utf-8") if hit else f"(missing: {adr})")
         if "visual" in bp.tags:
             pack.add(4, "visual.md (how this project is checked by eye)", _read(repo.root / "visual.md")
@@ -153,6 +157,9 @@ def build(repo: Repo, role: str, bp: Blueprint | None = None, extra: list[tuple[
             for ref in links.linked_refs(bp):
                 pack.add(4, f"upstream {ref} (a linked repo's blueprint this one builds on)",
                          links.upstream_block(repo, ref))
+                if role == "worker":
+                    for title, body in links.upstream_extras(repo, ref):
+                        pack.add(4, title, body)
         linked_nodes = [n for n in bp.lst("nav") if ":" in n]
         for n in linked_nodes:
             pack.add(4, f"nav node {n} (a linked repo's; read-only)", links.linked_node(repo, n)

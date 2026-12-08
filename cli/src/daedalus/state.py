@@ -262,13 +262,11 @@ def check_preconditions(repo: Repo, bp: Blueprint, target: str, by: str | None =
             raise Refused("blueprint isn't valid: " + "; ".join(errs))
         if bp.has_open_questions():
             raise Refused("blueprint has open questions; answer them first")
-        for adr in bp.lst("adrs"):
-            hits = list((repo.root / "decisions").glob(f"{adr}*.md"))
-            if not hits:
-                raise Refused(f"cites {adr}, which doesn't exist in decisions/")
-            ameta, _ = read_doc(hits[0])
-            if ameta.get("status") != "locked":
-                raise Refused(f"cites {adr}, which is '{ameta.get('status')}', not locked")
+        from . import links
+        for adr in bp.lst("adrs"):          # ADR-003 here, or engine:ADR-001 in a linked repo
+            why = links.adr_problem(repo, adr)
+            if why:
+                raise Refused(f"cites {why}")
     elif target == "in_progress":
         from . import links
         for dep in bp.lst("blocked_by"):

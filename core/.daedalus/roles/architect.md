@@ -42,4 +42,5 @@ When the repo links others in `config.yaml` (`links:`), a change that needs code
 blueprints: the one there first, this one waiting on it with `blocked_by: [<alias>:BP-NNN]`. Each stands alone: the
 linked one cites its own repo's ADRs and is reviewed against them. Put the contract the dependent builds against
 (types, functions, the op's inputs and outputs) in the linked blueprint's Approach or an `## Interface` section:
-that is what this repo's worker reads. Never plan edits to a linked repo inside this repo's blueprint.
+that is what this repo's worker reads. Never plan edits to a linked repo inside this repo's blueprint. A linked repo's ADR that binds this
+one is cited as `<alias>:ADR-NNN` in `adrs` (it must be locked there).

@@ -209,6 +209,56 @@ def test_worker_pack_has_the_upstream_contract():
     assert "upstream engine:BP-016" in text and "`blur(img, radius)`" in text and "never edit" in text
 
 
+def test_engine_adrs_can_be_cited():
+    engine, app = pair()
+    d = engine.root / "decisions"
+    (d / "ADR-001-one-device.md").write_text("---\nid: ADR-001\nstatus: locked\n---\n\n# One device\n",
+                                             encoding="utf-8")
+    (d / "ADR-002-draft.md").write_text("---\nid: ADR-002\nstatus: proposed\n---\n", encoding="utf-8")
+    b = blueprint(app, "BP-008", "draft")
+    b.path.write_text(b.path.read_text(encoding="utf-8").replace("adrs: []", "adrs: [engine:ADR-001]"),
+                      encoding="utf-8")
+    state.check_preconditions(app, state.get(app, "BP-008"), "approved")
+    assert "# One device" in packs.build(app, "worker", state.get(app, "BP-008")).render()
+    b.path.write_text(b.path.read_text(encoding="utf-8").replace("engine:ADR-001", "engine:ADR-002"),
+                      encoding="utf-8")
+    try:
+        state.check_preconditions(app, state.get(app, "BP-008"), "approved")
+        raise AssertionError("a proposed ADR can't be cited")
+    except Refused as e:
+        assert "engine:ADR-002 is 'proposed'" in str(e), e
+    b.path.write_text(b.path.read_text(encoding="utf-8").replace("engine:ADR-002", "ADR-001"), encoding="utf-8")
+    try:
+        state.check_preconditions(app, state.get(app, "BP-008"), "approved")
+        raise AssertionError("ADR-001 is the engine's, not this repo's")
+    except Refused as e:
+        assert "doesn't exist in decisions/" in str(e), e
+
+
+def test_linked_line_counts_only_what_this_repo_waits_on():
+    engine, app = pair()
+    blueprint(engine, "BP-001", "approved")            # an old spike: not this repo's business
+    line = dash.linked_lines(app)[0]
+    assert "waiting on BP-016 (approved)" in line and "BP-001" not in line, line
+    state.set_field(state.get(app, "BP-004").path, "status", "merged")
+    assert "nothing here waits on it" in dash.linked_lines(app)[0]
+
+
+def test_worker_pack_has_the_linked_route_and_digest():
+    engine, app = pair("accepted", "in_progress")
+    nodes = engine.root / "nav" / "nodes"
+    nodes.mkdir(parents=True, exist_ok=True)
+    (nodes / "core.md").write_text("---\nid: core\ngenerated:\n  files: [lib.rs]\n---\n\n# core\n",
+                                   encoding="utf-8")
+    routes = engine.root / "nav" / "routes"
+    routes.mkdir(parents=True, exist_ok=True)
+    (routes / "add-shader-pack.md").write_text("---\ntask_type: add-shader-pack\nstatus: new\n---\n\n"
+                                               "1. Read core, then add the pack.\n", encoding="utf-8")
+    text = packs.build(app, "worker", state.get(app, "BP-004")).render()
+    assert "engine route add-shader-pack" in text and "Read core, then add the pack" in text, text[-2000:]
+    assert "engine:core API digest" in text and "pub fn op" in text
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

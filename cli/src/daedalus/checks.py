@@ -111,15 +111,8 @@ def precheck(repo: Repo, bp_id: str) -> list[Check]:
         out.append(Check(f"{name} present", (bp.dir / name).is_file(), str(bp.dir / name)))
 
     # ADRs
-    bad = []
-    for adr in bp.lst("adrs"):
-        hit = next((repo.root / "decisions").glob(f"{adr}*.md"), None)
-        if not hit:
-            bad.append(f"{adr} missing")
-            continue
-        meta, _ = read_doc(hit)
-        if meta.get("status") != "locked":
-            bad.append(f"{adr} is {meta.get('status')}")
+    from . import links
+    bad = [why for why in (links.adr_problem(repo, adr) for adr in bp.lst("adrs")) if why]
     out.append(Check("cited ADRs locked", not bad, "; ".join(bad) or f"{len(bp.lst('adrs'))} cited, all locked"))
 
     # scope: touched files against the listed nodes, with worklog scope notes as the escape hatch (INV-01)

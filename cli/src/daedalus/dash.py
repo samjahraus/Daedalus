@@ -195,9 +195,17 @@ def linked_lines(repo: Repo) -> list[str]:
         except Refused as e:
             out.append(f"{alias}: {e}")
             continue
-        n = sum(1 for b in state.all_blueprints(other) if b.status not in ("merged", "abandoned"))
+        # only the linked work this repo's open blueprints wait on: the other repo's own backlog (spikes, its
+        # other work) is its board's business
+        waits = sorted({links.parse_ref(r)[1] for b in state.all_blueprints(repo)
+                        if b.status not in ("merged", "abandoned") for r in links.linked_refs(b)
+                        if links.parse_ref(r)[0] == alias})
+        open_ = [(i, links.status(repo, f"{alias}:{i}")) for i in waits]
+        open_ = [(i, s) for i, s in open_ if s != "merged"]
         run = running_bp(other)
-        out.append(f"{alias}: {other.top.name}, {n} open" + (f", running {run}" if run else ""))
+        what = (f"waiting on {', '.join(f'{i} ({s})' for i, s in open_)}" if open_
+                else "nothing here waits on it")
+        out.append(f"{alias}: {other.top.name}, {what}" + (f"; running {run}" if run else ""))
     return out
 
 
