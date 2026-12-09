@@ -84,7 +84,12 @@ def own_files(repo: Repo, bp: state.Blueprint, base: str | None) -> tuple[list[s
     script) still count, so nothing slips through unchecked."""
     changed = [f for f in repo.changed_files(base) if not is_junk(f)]
     # files that were already changed when this attempt started and still hold the same content aren't its work
-    stamps = next((e["already_changed"] for e in reversed(bp.events()) if e.get("already_changed") is not None), {})
+    # The first attempt from the same base: a blueprint reopened in place (after the review cap, a shelve and
+    # re-approve) would otherwise count its own earlier, unchanged-since edits as "already changed" and drop them.
+    starts = [e for e in bp.events() if e.get("already_changed") is not None]
+    latest = starts[-1] if starts else {}
+    first = next((e for e in starts if e.get("base") == latest.get("base")), latest)
+    stamps = first.get("already_changed") or {}
     if stamps:
         now = repo.file_stamps([f for f in changed if f in stamps])
         changed = [f for f in changed if f not in stamps or now[f] != stamps[f]]

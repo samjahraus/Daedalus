@@ -57,6 +57,19 @@ def test_files_already_changed_at_the_start_are_not_its_work():
     assert "art/touched.png" in own and "new.py" in own
 
 
+def test_reopened_blueprint_keeps_its_earlier_edits():
+    """IvyFlow BP-048: reopened in place after the review cap, its merge left out files it changed before the reopen."""
+    r = repo_with_wip()
+    b = start(r, roles.patch_blueprint(r, "A change"))
+    (r.top / "early.py").write_text("e = 1\n", encoding="utf-8")       # first attempt's work, untouched after
+    first = next(e for e in b.events() if e.get("already_changed") is not None)
+    b.log({"type": "transition", "by": "cli", "from": "approved", "to": "in_progress", "base": first["base"],
+           "already_changed": r.file_stamps(r.changed_files(None))})    # the reopen, as state.transition logs it
+    (r.top / "late.py").write_text("l = 1\n", encoding="utf-8")
+    own, _ = checks.own_files(r, state.reload(b), checks.diff_base(r, b))
+    assert "early.py" in own and "late.py" in own
+
+
 def test_one_blueprint_at_a_time_in_one_checkout():
     r = repo_with_wip()
     a = start(r, roles.patch_blueprint(r, "First"))
