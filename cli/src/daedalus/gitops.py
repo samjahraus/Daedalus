@@ -37,13 +37,13 @@ def blueprint_files(repo: Repo, bp: state.Blueprint) -> tuple[list[str], list[st
     files that still differ from HEAD: a change the worker later undid isn't committed."""
     dirty = _dirty(repo)
     touched, mixed = set(), set()
-    for e in bp.events():
-        if e.get("type") == "files":
-            # changed before this blueprint first touched it: yours. A later run (a resume, a retry) finds the
-            # blueprint's own earlier edits already there; those aren't yours.
-            mixed |= set(e.get("already_dirty") or []) - touched
-            touched |= set(e.get("files") or [])
-    if not any(e.get("type") == "files" for e in bp.events()):
+    recorded = state.files_events(bp)
+    for e in recorded:
+        # changed before this blueprint first touched it: yours. A later run (a resume, a retry) finds the
+        # blueprint's own earlier edits already there; those aren't yours.
+        mixed |= set(e.get("already_dirty") or []) - touched
+        touched |= set(e.get("files") or [])
+    if not recorded:
         # a steerer's subagent worker records no files event: take what the scope check measured, the diff since
         # this attempt started minus files that were already changed then and still hold the same content
         from . import checks

@@ -244,7 +244,7 @@ def claimed(other: Repo) -> set[str]:
     dependent's."""
     from . import state
     return {str(f) for b in state.all_blueprints(other) if b.status in UNMERGED
-            for e in b.events() if e.get("type") == "files" for f in e.get("files") or []}
+            for e in state.files_events(b) for f in e.get("files") or []}
 
 
 def snapshot(repo: Repo) -> dict[str, dict]:
@@ -313,6 +313,7 @@ def recorded_edits(bp, repo: Repo | None = None) -> dict[str, list[str]]:
 def upstream_block(repo: Repo, ref: str) -> str:
     """What a linked blocker changes, for the dependent's worker: its goal, contract, criteria and nav delta, and the
     files it touched. Not its diff: build against the contract."""
+    from . import state
     from .repo import section
     try:
         target, b = resolve(repo, ref)
@@ -327,7 +328,7 @@ def upstream_block(repo: Repo, ref: str) -> str:
     delta = b.dir / "nav-delta.yaml"
     if delta.is_file():
         parts.append("### nav-delta.yaml\n```yaml\n" + delta.read_text(encoding="utf-8").strip() + "\n```")
-    files = sorted({f for e in b.events() if e.get("type") == "files" for f in e.get("files") or []})
+    files = sorted({f for e in state.files_events(b) for f in e.get("files") or []})
     if files:
         parts.append("### files it changed\n" + "\n".join(f"- {f}" for f in files))
     return "\n\n".join(parts)
@@ -336,6 +337,7 @@ def upstream_block(repo: Repo, ref: str) -> str:
 def upstream_nodes(target: Repo, b) -> list[str]:
     """The linked blueprint's nav nodes: the ones it lists, the new ones its delta created, and the owners of the
     files it changed, in that order, without repeats."""
+    from . import state
     import yaml
     from . import nav
     ids = [n for n in b.lst("nav") if ":" not in n]
@@ -347,12 +349,11 @@ def upstream_nodes(target: Repo, b) -> list[str]:
             data = {}
         ids += [str(n.get("id")) for n in data.get("new_nodes") or [] if isinstance(n, dict) and n.get("id")]
     nodes = nav.load_nodes(target)
-    for e in b.events():
-        if e.get("type") == "files":
-            for f in e.get("files") or []:
-                o = nav.owner(nodes, str(f).replace("\\", "/"))
-                if o:
-                    ids.append(o.id)
+    for e in state.files_events(b):
+        for f in e.get("files") or []:
+            o = nav.owner(nodes, str(f).replace("\\", "/"))
+            if o:
+                ids.append(o.id)
     have = {n.id for n in nodes}
     return [n for n in dict.fromkeys(ids) if n in have]
 
@@ -361,6 +362,7 @@ def upstream_extras(repo: Repo, ref: str) -> list[tuple[str, str]]:
     """(title, body) blocks from the linked repo for the dependent's worker: the routes for the nodes the linked
     blueprint touched (how to do this kind of task there) and those nodes' API digests (declarations as they are
     now), so the worker builds against them without exploring that repo."""
+    from . import state
     from . import digest, pack as packs
     try:
         target, b = resolve(repo, ref)
@@ -369,7 +371,7 @@ def upstream_extras(repo: Repo, ref: str) -> list[tuple[str, str]]:
     alias = parse_ref(ref)[0]
     ids = upstream_nodes(target, b)
     out = []
-    files = sorted({f for e in b.events() if e.get("type") == "files" for f in e.get("files") or []})
+    files = sorted({f for e in state.files_events(b) for f in e.get("files") or []})
     for name, text in packs._routes_for(target, ids, files):
         out.append((f"{alias} route {name} (how this is done in {target.top.name})", text))
     for n in ids:

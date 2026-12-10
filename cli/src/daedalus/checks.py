@@ -95,7 +95,7 @@ def own_files(repo: Repo, bp: state.Blueprint, base: str | None) -> tuple[list[s
         changed = [f for f in changed if f not in stamps or now[f] != stamps[f]]
 
     def recorded(b: state.Blueprint) -> set[str]:
-        return {f for e in b.events() if e.get("type") == "files" for f in e.get("files") or []}
+        return {f for e in state.files_events(b) for f in e.get("files") or []}
     mine = recorded(bp)
     theirs: set[str] = set()
     for o in state.all_blueprints(repo):

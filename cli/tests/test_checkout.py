@@ -15,6 +15,12 @@ def start(r, b):
     return state.reload(b)
 
 
+def implement(r, b):
+    (b.dir / "worklog.md").write_text("# Worklog\n", encoding="utf-8")
+    (b.dir / "nav-delta.yaml").write_text("nodes: []\nnew_nodes: []\n", encoding="utf-8")
+    state.transition(r, b.id, "implemented", "worker")
+
+
 def test_diff_starts_where_the_work_started():
     r = repo_with_wip()
     git(r, "checkout", "-q", "-b", "feature")
@@ -68,6 +74,36 @@ def test_reopened_blueprint_keeps_its_earlier_edits():
     (r.top / "late.py").write_text("l = 1\n", encoding="utf-8")
     own, _ = checks.own_files(r, state.reload(b), checks.diff_base(r, b))
     assert "early.py" in own and "late.py" in own
+
+
+def test_subagent_workers_files_are_recorded_when_marked_implemented():
+    """IvyFlow BP-054/055: two blueprints open at once, both built by subagent workers that log no files, were
+    each blamed for the other's edits. Marking implemented snapshots what the blueprint changed."""
+    r = repo_with_wip()
+    a = start(r, roles.patch_blueprint(r, "First"))
+    (r.top / "a.py").write_text("a = 1\n", encoding="utf-8")
+    implement(r, a)
+    b = start(r, roles.patch_blueprint(r, "Second"))
+    (r.top / "b.py").write_text("b = 1\n", encoding="utf-8")
+    implement(r, b)
+    a, b = state.reload(a), state.reload(b)
+    assert [e["files"] for e in state.files_events(a)] == [["a.py"]]
+    own_b, _ = checks.own_files(r, b, checks.diff_base(r, b))
+    assert "b.py" in own_b and "a.py" not in own_b
+    own_a, _ = checks.own_files(r, a, checks.diff_base(r, a))
+    assert "a.py" in own_a and "b.py" not in own_a
+
+
+def test_a_harness_runs_record_beats_the_mark_snapshot():
+    """A diff snapshot can hold your own edits made during the run; a harness run's exact record wins."""
+    r = repo_with_wip()
+    b = start(r, roles.patch_blueprint(r, "A change"))
+    (r.top / "mine.py").write_text("m = 1\n", encoding="utf-8")
+    (r.top / "yours.py").write_text("y = 1\n", encoding="utf-8")   # you, while the worker ran
+    implement(r, b)
+    b.log({"type": "files", "by": "worker", "files": ["mine.py"], "already_dirty": []})
+    files = {f for e in state.files_events(state.reload(b)) for f in e["files"]}
+    assert files == {"mine.py"}
 
 
 def test_one_blueprint_at_a_time_in_one_checkout():

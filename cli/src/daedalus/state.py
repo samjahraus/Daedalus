@@ -279,7 +279,7 @@ def check_preconditions(repo: Repo, bp: Blueprint, target: str, by: str | None =
                 raise Refused(f"{name} is missing from {bp.dir.name}/")
         # a blueprint that changed no file (a carry-over that only records a human check) has no nav change to
         # describe: asking for an entry per listed node only sends the worker round in circles
-        changed = [f for e in bp.events() if e.get("type") == "files" for f in e.get("files") or []]
+        changed = [f for e in files_events(bp) for f in e.get("files") or []]
         if not bp.is_spike and changed:
             from . import nav
             # only the listed nodes whose files the change touched owe an entry: a node the plan named but the
@@ -387,7 +387,24 @@ def transition(repo: Repo, bp_id: str, target: str, by: str, note: str | None = 
     if note:
         ev["note"] = note
     bp.log(ev)
+    if target == "implemented" and by == "worker" and repo.is_git():
+        # A steerer's subagent worker records no files event of its own (only a harness run does), so with two
+        # blueprints open in one checkout each would be blamed for the other's edits, and a merge could miss
+        # files. Snapshot what this blueprint changed now; a harness run's own record overrides these.
+        from . import checks
+        files = [f for f in checks.own_files(repo, bp, checks.diff_base(repo, bp))[0] if not f.startswith(".daedalus/")]
+        if files:
+            bp.log({"type": "files", "by": "worker", "source": "mark", "files": files})
     return target
+
+
+def files_events(bp: "Blueprint") -> list[dict]:
+    """The blueprint's files events. A harness run records exactly what its worker changed; `mark implemented`
+    snapshots the diff (source: mark) for workers that record nothing. The snapshots count only when no run
+    recorded anything, since a diff snapshot can also hold your own edits made while the worker ran."""
+    events = [e for e in bp.events() if e.get("type") == "files"]
+    exact = [e for e in events if e.get("source") != "mark"]
+    return exact or events
 
 
 def record_verify(repo: Repo, bp_id: str, tier: str, result: str, commit: str, by: str,

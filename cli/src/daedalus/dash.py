@@ -790,7 +790,7 @@ def checkout_holder(repo: Repo, b: state.Blueprint, status_of: dict) -> str | No
         if s == "escalated":
             # stopped and waiting on you: it holds the checkout only if its worker's edits are still there
             o = state.get(repo, i)
-            files = {f for e in o.events() if e.get("type") == "files" for f in e.get("files") or []}
+            files = {f for e in state.files_events(o) for f in e.get("files") or []}
             if not files & set(repo.changed_files(None)):
                 continue
         return i
